@@ -2,24 +2,30 @@
 //! frames (never earlier output), so every frame can be rendered on its own, in any order.
 
 use crate::detmath::{env, iround};
-use crate::image::{Rect, View, over, scale};
-use crate::motion::{Caches, MR, motion_cached};
+use crate::image::{Rect, Src, View, over, scale};
+use crate::motion::{Caches, MR, feature_known, frame_id, motion_by_id, motion_known};
 use crate::sched::{Ctx, ECHO, Ev, MAX_BACK, MOSH, STUTTER};
 use rayon::prelude::*;
 use std::sync::Mutex;
 
 /// Earlier source frames: `get(k)` = k frames back (0 = this frame, clean), None if missing.
+/// `keys[k]` = the host's key for frame k (0 = none): see motion::frame_id.
 pub struct Hist<'a> {
     pub cur: View,
-    pub back: &'a [Option<View>],      // index k-1 = k frames back
+    pub back: &'a [Option<Src>],       // index k-1 = k frames back
+    pub keys: [u64; MAX_BACK + 1],
 }
 
 impl Hist<'_> {
-    pub fn get(&self, k: usize) -> Option<View> {
+    pub fn get(&self, k: usize) -> Option<Src> {
         if k == 0 {
-            return Some(self.cur);
+            return Some(Src::F32(self.cur));
         }
         self.back.get(k - 1).copied().flatten()
+    }
+    /// Frame k's name in the motion caches; None if it has neither a key nor pixels here.
+    pub fn id(&self, k: usize) -> Option<u64> {
+        frame_id(self.keys.get(k).copied().unwrap_or(0), self.get(k).as_ref())
     }
     /// Largest k <= want (and <= MAX_BACK) with a frame, 0 if none.
     pub fn depth(&self, want: i64) -> usize {
@@ -31,7 +37,9 @@ impl Hist<'_> {
 /// (ya, yb, xa, xb) for a time effect: a horizontal band across the subject box (widened by
 /// `wide` box widths each side), or with probability `full_p` the whole box.
 #[allow(clippy::too_many_arguments)]
-fn band(c: &Ctx, ev: &Ev, wide: f64, full_p: f64, lo: f64, hi: f64, w: usize, h: usize) -> (usize, usize, usize, usize) {
+fn band(c: &Ctx, ev: &Ev, wide: f64, full_p: f64, lo: f64, hi: f64, w: usize, h: usize, sc: f64) -> (usize, usize, usize, usize) {
+    // sc (the effect's size) scales the band's height and how far it reaches past the box
+    let (lo, hi, wide) = (lo * sc, hi * sc, wide * sc);
     let (x0, y0, x1, y1) = c.bbox;
     let (bw, bh) = ((x1 - x0) as f64, (y1 - y0) as f64);
     let p = &ev.p;
@@ -93,12 +101,13 @@ fn echo_plan(c: &Ctx, ev: &Ev, avail: &dyn Fn(usize) -> bool, w: usize, h: usize
     if lags.is_empty() {
         return None;
     }
-    let region = band(c, ev, 0.5, 0.3, 0.2, 0.8, w, h);
+    let sc = c.scale(ECHO);
+    let region = band(c, ev, 0.5, 0.3, 0.2, 0.8, w, h, sc);
     if region.1 - region.0 < 2 || region.3 - region.2 < 2 {
         return None;
     }
     let (bw, bh) = box_wh(c);
-    let amp = 0.4 + 0.6 * c.p.intensity;
+    let amp = (0.4 + 0.6 * c.p.intensity) * sc;          // the trails drift further when bigger
     let ddx = (p[5] - 0.5) * 0.08 * bw * amp;
     let ddy = (p[6] - 0.5) * 0.03 * bh * amp;
     let l = lags.len();
@@ -119,7 +128,7 @@ pub fn echo(c: &Ctx, hist: &Hist, out: &View, wrote: &mut Rect) -> usize {
     let mut n = 0;
     for ev in c.events(ECHO) {
         let Some(pl) = echo_plan(c, &ev, &|k| hist.depth(k as i64) == k, w, h) else { continue };
-        let frames: Vec<View> = pl.lags.iter().map(|&k| hist.get(k).unwrap()).collect();
+        let frames: Vec<Src> = pl.lags.iter().map(|&k| hist.get(k).unwrap()).collect();
         let (ya, yb, xa, xb) = pl.region;
         *wrote = wrote.union(Rect::new(ya, yb, xa, xb));
         for_region(out, ya, yb, xa, xb, |x, y, o| {
@@ -168,12 +177,13 @@ fn stutter_plan(c: &Ctx, ev: &Ev, depth: &dyn Fn(i64) -> usize, w: usize, h: usi
     }
     let (x0, y0, _, _) = c.bbox;
     let (bw, bh) = box_wh(c);
+    let sc = c.scale(STUTTER);
     let region = if p[5] < 0.1 {
-        band(c, ev, 0.15, 1.1, 0.0, 0.0, w, h)                     // the whole subject freezes
+        band(c, ev, 0.15, 1.1, 0.0, 0.0, w, h, 1.0)                // the whole subject freezes
     } else if p[5] < 0.4 {
-        band(c, ev, 0.3, 0.0, 0.04, 0.3, w, h)                     // a band across it
+        band(c, ev, 0.3, 0.0, 0.04, 0.3, w, h, sc)                 // a band across it
     } else {
-        let (rw, rh) = (bw * (0.12 + 0.6 * p[1]), bh * (0.03 + 0.25 * p[3]));   // a block
+        let (rw, rh) = (bw * (0.12 + 0.6 * p[1]) * sc, bh * (0.03 + 0.25 * p[3]) * sc);   // a block
         let xa = (x0 as f64 + p[0] * (bw - rw).max(1.0)).clamp(0.0, w as f64);
         let ya = (y0 as f64 + p[6] * (bh - rh).max(1.0)).clamp(0.0, h as f64);
         let xb = (xa.floor() + rw).clamp(0.0, w as f64);
@@ -184,7 +194,7 @@ fn stutter_plan(c: &Ctx, ev: &Ev, depth: &dyn Fn(i64) -> usize, w: usize, h: usi
         return None;
     }
     let amp = 0.4 + 0.6 * c.p.intensity;
-    let dx = if p[6] > 0.75 { iround((c.held(ev, 1, period) - 0.5) * 0.25 * bw * amp) } else { 0 };
+    let dx = if p[6] > 0.75 { iround((c.held(ev, 1, period) - 0.5) * 0.25 * bw * amp * sc) } else { 0 };
     Some(StutterPlan { lag, region, dx })
 }
 
@@ -224,7 +234,7 @@ fn mosh_plan(c: &Ctx, ev: &Ev, depth: &dyn Fn(i64) -> usize, w: usize, h: usize)
     if lag < 1 {
         return None;
     }
-    let region = band(c, ev, 0.35, 0.25, 0.15, 0.7, w, h);
+    let region = band(c, ev, 0.35, 0.25, 0.15, 0.7, w, h, 1.0);
     if region.1 - region.0 < 2 || region.3 - region.2 < 2 {
         return None;
     }
@@ -242,19 +252,18 @@ pub fn mosh(c: &Ctx, hist: &Hist, out: &View, cache: &Mutex<Caches>, wrote: &mut
     let mut n = 0;
     for ev in c.events(MOSH) {
         let Some(pl) = mosh_plan(c, &ev, &|k| hist.depth(k), w, h) else { continue };
-        // every frame from the held one to now is needed (motion between each pair)
-        if (0..=pl.lag).any(|k| hist.get(k).is_none()) {
-            continue;
-        }
+        // the held frame itself, and the motion between every pair of frames since: from the
+        // frames, or (frames with a host key) from what the caches already hold about them
+        let Some(held) = hist.get(pl.lag) else { continue };
+        let Some(ids) = (0..=pl.lag).map(|k| hist.id(k)).collect::<Option<Vec<u64>>>() else { continue };
         let (ya, yb, xa, xb) = pl.region;
         let m = ((pl.lag.min(8) as i64 * MR * s as i64) as f64 * pl.gain) as usize + 2;
         let (cy0, cy1, cx0, cx1) = (ya.saturating_sub(m) as i64, (yb + m).min(h) as i64,
                                     xa.saturating_sub(m) as i64, (xb + m).min(w) as i64);
         // motion of each step, newest first: field k = frame k+1 -> frame k
-        let fields: Vec<_> = (0..pl.lag)
-            .map(|k| motion_cached(cache, &hist.get(k + 1).unwrap(), &hist.get(k).unwrap(), s))
-            .collect();
-        let held = hist.get(pl.lag).unwrap();
+        let Some(fields) = (0..pl.lag)
+            .map(|k| motion_by_id(cache, ids[k + 1], hist.get(k + 1).as_ref(), ids[k], hist.get(k).as_ref(), s))
+            .collect::<Option<Vec<_>>>() else { continue };
         let gain = pl.gain;
         *wrote = wrote.union(Rect::new(ya, yb, xa, xb));
         // glitch.py replays the held frame through every step: base[x] = base[x + d_k(x)] inside
@@ -287,8 +296,11 @@ pub fn mosh(c: &Ctx, hist: &Hist, out: &View, cache: &Mutex<Caches>, wrote: &mut
 }
 
 /// Which earlier frames this frame's time effects will read, if `max_back` frames exist
-/// before it (k = 1..=max_back): the host fetches exactly these and nothing else.
-pub fn needed(c: &Ctx, w: usize, h: usize, max_back: usize) -> Vec<usize> {
+/// before it (k = 1..=max_back): the host fetches exactly these and nothing else. With host
+/// keys (`keys[k]`, 0 = none) a mosh needs its held frame, but the frames in between only if
+/// the motion through them isn't cached yet.
+pub fn needed(c: &Ctx, w: usize, h: usize, max_back: usize, keys: &[u64; MAX_BACK + 1], cache: &Mutex<Caches>)
+              -> Vec<usize> {
     let max_back = max_back.min(MAX_BACK);
     let avail = |k: usize| k >= 1 && k <= max_back;
     let depth = |want: i64| want.clamp(0, max_back as i64) as usize;
@@ -310,7 +322,27 @@ pub fn needed(c: &Ctx, w: usize, h: usize, max_back: usize) -> Vec<usize> {
     if c.gain(MOSH) > 0.0 {
         for ev in c.events(MOSH) {
             if let Some(pl) = mosh_plan(c, &ev, &depth, w, h) {
-                (1..=pl.lag).for_each(|k| need[k] = true);
+                need[pl.lag] = true;
+                let s = mosh_scale(w, h);
+                for k in 0..pl.lag {
+                    let (ip, inx) = (frame_id(keys[k + 1], None), frame_id(keys[k], None));
+                    if let (Some(ip), Some(inx)) = (ip, inx) {
+                        if motion_known(cache, ip, inx, s) {
+                            continue;
+                        }
+                        if !feature_known(cache, ip, s) {
+                            need[k + 1] = true;
+                        }
+                        if k >= 1 && !feature_known(cache, inx, s) {
+                            need[k] = true;
+                        }
+                    } else {
+                        need[k + 1] = true;
+                        if k >= 1 {
+                            need[k] = true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -320,6 +352,7 @@ pub fn needed(c: &Ctx, w: usize, h: usize, max_back: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::motion::motion_cached;
     use crate::image::Frame;
     use crate::sched::Params;
 
@@ -335,7 +368,7 @@ mod tests {
             let (ya, yb, xa, xb) = pl.region;
             let m = ((pl.lag.min(8) as i64 * MR * s as i64) as f64 * pl.gain) as usize + 2;
             let (cy0, cy1, cx0, cx1) = (ya.saturating_sub(m), (yb + m).min(h), xa.saturating_sub(m), (xb + m).min(w));
-            let mut base = Frame::from_view(&hist.get(pl.lag).unwrap());
+            let mut base = Frame::from_src(&hist.get(pl.lag).unwrap());
             for k in (0..pl.lag).rev() {
                 let mo = motion_cached(cache, &hist.get(k + 1).unwrap(), &hist.get(k).unwrap(), s);
                 let old = base.clone();
@@ -381,8 +414,8 @@ mod tests {
             p.gains[MOSH] = 3.0;
             for i in 17..30usize {
                 let c = Ctx::new(p.clone(), i as f64 / 25.0, i as i64, (30, 20, 226, 140));
-                let back: Vec<Option<View>> = (1..=MAX_BACK).map(|k| if k <= i { Some(views[i - k]) } else { None }).collect();
-                let hist = Hist { cur: views[i], back: &back };
+                let back: Vec<Option<Src>> = (1..=MAX_BACK).map(|k| if k <= i { Some(Src::F32(views[i - k])) } else { None }).collect();
+                let hist = Hist { cur: views[i], back: &back, keys: [0; MAX_BACK + 1] };
                 let cache = Mutex::new(Caches::default());
                 let (mut a, mut b) = (Frame::from_view(&views[i]), Frame::from_view(&views[i]));
                 let na = mosh(&c, &hist, &a.view(), &cache, &mut Rect::new(0, 0, 0, 0));

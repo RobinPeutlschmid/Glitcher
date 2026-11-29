@@ -4,6 +4,211 @@ Version numbers: MAJOR.MINOR.PATCH. The version lives in one place, `__version__
 the GUI title, `--version` of every tool, saved presets and the portable build's zip name read it
 from there.
 
+## 2.3.2 — 2026-11-29
+
+### EXR sequences: 5-6x faster, a third less memory
+Measured on a 20-frame 4K EXR shot, one render process, 2 cores, against 2.3.1:
+**92.6 s -> 14.8 s** with strong time effects (1.22 -> 0.78 GB peak), **127 s -> 25 s** with the
+heaviest (2.20 -> 1.54 GB). The engine's own render was ~0.1-0.2 s of each frame; the rest was
+NumPy converting EXR frames in and out (~3 s a 4K frame).
+
+- **EXR conversions run in the engine library**, one parallel pass each way, whichever renderer
+  draws the frames: unpremultiply + sRGB curve + interleave on the way in (1.1 s -> 0.14 s a 4K
+  frame, file read included), and on the way out the curve + premultiply, the untouched-pixel
+  pass-through and the cast to half float, written straight into the file's planes (2.0 s ->
+  0.3 s, compression included). The values are NumPy's but for the sRGB curve's power, computed
+  without the platform's maths library (same bits on Windows, macOS and Linux): a few values
+  differ in their last bit, which half float doesn't keep. Against 2.3.1's renders 99.995 % of
+  the pixels are bit-identical; a few dozen in a shot differ visibly, where a mosh's motion search
+  tipped to the other of two near-equal motions. Untouched pixels still come back as the file's
+  own bits. `GLITCHER_EXR_IO=numpy` keeps the NumPy path (also used without the library).
+- **Half floats convert with the CPU's F16C instructions** where it has them (x86-64; the same
+  bits as before, tested over every half value and every rounding boundary). This also speeds up
+  the Fusion node, which Resolve feeds half-float frames during playback.
+- The file's own values are kept as its half-float planes (8 bytes a pixel, was a 16-byte float
+  copy), and earlier EXR frames are premultiplied straight into half float.
+- **OpenEXR reads and writes on up to 4 threads** (it used one): 4K ZIP read 84 -> 40 ms, write
+  252 -> 136 ms. Each render worker gets its share of the cores.
+- **The planner's EXR scan reads only what it needs**: the layout box comes from the alpha plane
+  as stored (same box as before, tested at the threshold), not from a float copy of the frame
+  turned into an 8-bit image: 4.4 s -> 1.2 s to plan the 20 frames.
+- **The editor resizes EXR previews ~3x faster** (each previewed frame and every earlier frame
+  its time effects read): the four channels in parallel, each premultiplied into its own plane;
+  the same values as before.
+- **Fixed: a render could hang on Linux.** Worker processes were forked there, and a fork of a
+  process whose OpenEXR or engine-library threads had started waits forever for threads it
+  doesn't have (seen with the Python renderer writing EXR). Every pool - render, scan, the
+  editor's previews - now starts fresh processes, as Windows and macOS always did.
+- The native EXR memory estimate follows: 0.85 GB + 120 bytes a pixel (was 190).
+- New C functions (ABI unchanged, struct layouts are the same; glitch.py checks for them and
+  falls back to NumPy with an older library): `gc_planes_to_work`, `gc_work_to_planes`,
+  `gc_unpremultiply_keep`; `gc_premultiply` also writes half float.
+
+## 2.3.1 — 2026-11-29
+
+### EXR sequences: earlier frames in half float
+Measured on a 20-frame 4K EXR shot with heavy time effects (one render process, 2 cores):
+**3.0 GB -> 2.0 GB peak, 186 s -> 159 s.**
+
+- The decoded-frame cache keeps EXR frames as premultiplied **half float** (8 bytes a pixel
+  instead of 16), converted once when a file is read (through the engine's own premultiply, then
+  rounded to half), and the engine reads them in place. Half float has 11 bits of mantissa and
+  the range for HDR: echo and stutter come out within 0.25 / 255 of the float32 path. A mosh's
+  motion search can tip to the other of two almost equal motions for a block, so a few of its
+  pixels differ more: 0.007 % of the pixels by more than 0.5 / 255 on that shot. A render is
+  still reproducible: frames rendered alone match a full render.
+- The current frame stays float32, so untouched pixels still pass through from the file exactly.
+  It isn't named for the motion cache (an EXR frame goes in as float32 now and as half float
+  later: under one name the cache could mix them).
+- **The Fusion node gains too:** Resolve hands it float16 frames during playback, and the engine
+  now reads float16 earlier frames in place instead of converting each to a float32 copy (the
+  same values: bit-identical, tested).
+- Untouched EXR pixels are restored without full-size float copies of the frame.
+- **Fixed: EXR renders ignored their size in the memory estimate.** Pillow can't open EXR, so
+  the estimate saw a 1-pixel frame and started every worker (both renderers). It now reads the
+  size, and native EXR renders are estimated at 0.85 GB + 190 bytes a pixel.
+
+## 2.3.0 — 2026-11-29
+
+### A third of the memory for native renders
+Measured on a 30-frame 4K shot with heavy time effects (one render process, 2 cores): **3.3 GB
+-> 1.2 GB peak, 47 s -> 34 s**, pixel for pixel the same frames.
+
+- **Earlier frames stay 8-bit.** The app handed the engine every earlier frame it reads as a
+  premultiplied float copy (16 bytes a pixel, 133 MB at 4K, up to 24 at once) and converted it
+  in Python first. They now go as the 8-bit straight-alpha frames the decoded-frame cache
+  already holds (4 bytes a pixel, no copy, no conversion); the engine turns a pixel into
+  premultiplied float when it reads it, with exactly the conversion's arithmetic. EXR frames
+  stay float (8 bits can't hold their HDR).
+- **A mosh asks for fewer frames.** It replays the motion between every pair of frames since
+  its event began, so the engine asked for every one of them (up to 16) at full size, though the
+  motion comes from a 384 px grey copy it caches anyway. The app now names its frames (file,
+  modification time and size, how it was read, the canvas): the engine caches the motion by
+  those names and asks only for the frame the mosh holds, plus the frames in between it hasn't
+  seen yet. A render worker goes through the shot in order, so after its first frames that is
+  almost none: 545 -> 112 frames fetched over 120 moshed frames. The Fusion node still tells
+  frames apart by their content (its frames can change under the same number).
+- The engine is told how many earlier frames exist (the app said 24 even at a shot's first
+  frames). An effect looking back further than the shot's start now uses the earliest frame
+  there is, as glitch.py's renderer and the node do; before, whether it did depended on which
+  other effects had asked for frames, so a few early frames of a shot can come out differently.
+- The worker memory estimate follows: 0.85 GB + 100 bytes a pixel (was 0.95 GB + 350): a 4K
+  render on 16 threads is planned at about 7 GB for its 4 native workers instead of 13 GB.
+- C interface ABI 11: `GcImage.flags` (was reserved) with `GC_IMG_STRAIGHT` for 8-bit
+  straight-alpha earlier frames; `GcParams.frame_keys` (25 keys, NULL = none). The engine's
+  history is a `Src` (a float view, or 8-bit straight read in place); `render_scene` takes either.
+  Update Glitcher.fuse and the library together.
+
+## 2.2.1 — 2026-11-29
+
+A code audit: static analysis, every option on 19 stress datasets with both renderers, fuzzing,
+the editor driven by random actions, profiling. Fixes:
+
+### Bugs
+- **The editor could close itself.** A setting argparse rejects (from a hand-edited or old
+  preset, e.g. a negative box grow) raised SystemExit inside the Render button's callback,
+  which ends the program. Settings are now parsed with `glitch.parse_settings()`, which raises
+  an ordinary error with argparse's message; the editor shows it instead (also in the live
+  preview, where it used to say only "invalid setting").
+- **Half-typed number fields** gave "float() argument must be ... not 'NoneType'"; they now
+  name the field ("Seed: not a number"). An unknown preview scale in a preset no longer breaks
+  the preview.
+- **Semi-transparent untouched EXR pixels weren't always copied exactly with the native
+  engine.** glitch.py copies pixels the glitch didn't touch straight from the source EXR, but
+  only when they compare equal; the native float path's straight -> premultiplied -> straight
+  round trip is off by ~1e-5 where alpha is below 1, so those pixels were re-encoded instead.
+  With half-float output (the default) the re-encoding lands on the same value anyway; with
+  `--exr-depth float` it didn't (measured on a test shot: 67 % -> 85 % of the semi-transparent
+  pixels bit-identical, 82 % -> 88 % of all visible ones). The native renderer now hands back
+  the input's own values where the engine left a pixel alone.
+- **Native renders could run out of memory at 4K.** The engine holds every earlier frame it
+  reads (up to 24) as a float canvas: 3.3 GB per worker measured at 4K with heavy time effects,
+  while the worker-count estimate assumed glitch.py's 1.9 GB, so 4 workers could ask for 13 GB.
+  The estimate now uses the native numbers (0.95 GB + 350 bytes per pixel) and the worker cap
+  (a quarter of the cores) is applied before it, so the editor's "N of M workers" note is right.
+- **Low res got blockier with Box grow.** The block size was relative to the grown layout box;
+  it is now relative to the box before growing, in both renderers (growing spreads the glitch).
+- glitch.py's own renderer turned 3D on only for a non-zero pitch or roll when no yaw was given
+  (`pitch or roll`), the native one for any given angle, as documented; both now follow the
+  documentation. `glitch_native.glitch(t=...)` without `frame` rounded t x fps where glitch.py
+  floors it.
+- The engine's motion cache panicked forever after one panic while its lock was held (a
+  poisoned mutex); it now recovers like the engine's other locks.
+
+### Removed
+- Unused engine code: `fx_frame::run_all`, `Before::tiles_wide` and its field; the editor's
+  `SystemExit` handlers (nothing raises it there any more).
+
+### Checked, and fine
+- Every option on tiny (1 x 1, 3 x 5), odd, very wide / tall, opaque, empty, faint-alpha,
+  grey, grey + alpha, palette, 16-bit, EXR HDR, numbering-gap, unicode-path and 4K inputs,
+  both renderers: all render, no non-finite values; frames of mixed size give a clear error.
+- 3,300 fuzzed C-interface calls (NaN / inf / negative values, odd sizes, all formats, flipped
+  strides, mismatched history and plate sizes) and 2,700 fuzzed `glitch()` calls: no crash,
+  no panic, no non-finite pixel.
+- The two renderers' effect strengths agree over long runs (changed pixels per frame within
+  ±12 %, event rates within 7 %); short comparisons swing more because the activity curve is
+  slow.
+
+## 2.2.0 — 2026-11-28
+
+### Effect sizes
+- **A size per effect** (the editor's × box next to each strength, the node's *Effect sizes*
+  group, `--scale FX=S,...`, `scales=` in `glitch()`): how big it draws, apart from how strong.
+  1 = as before (bit for bit), 0.1..8.
+  - JPEG: macroblocks of 8 × n px (n = the size rounded); each codec sample is the mean of
+    n × n pixels, and the damaged area stays the same share of the body.
+  - Blocks: the rectangles' width and height (their jumps scale with them). Slices: the strips'
+    height. Wave: the band's height and wavelength. Sort: the columns' width and length. Smear:
+    the streaks' width and length. RGB split: the channel offset (and the 3D parallax).
+  - Scanlines: the spacing (round(height / 300 × size)) and the dark lines' thickness (the size
+    rounded, always leaving a gap). Noise: grain in n × n px cells.
+  - Echo: the band's height and reach, and the trails' drift. Stutter: the frozen band or block,
+    and its sideways jump.
+  - None for tint (a colour wash) and mosh: tried, but 4x the mosh band changed only 1-16 % more
+    pixels (the other effects: 2-4x), because the band already covers the moving body.
+- The editor's settings panel is a little wider (500 px) to fit the size boxes.
+- C interface ABI 10: `GcParams` gains `scales[13]` (glitch.py's effect order, 1 = default).
+  Update Glitcher.fuse and the library together.
+
+## 2.1.0 — 2026-11-28
+
+### Low resolution
+- **Low res** (editor, node; `--lowres PX`): the subject drawn as if the layout box were PX
+  pixels tall. Square blocks, each the average of what it covers (weighted by alpha, so edge
+  blocks fade instead of darkening), on a grid from the canvas corner. Relative to the box, so
+  the half-size preview and the full render show the same blocks.
+- **Resolution drops** (`--drops 0..3`): short moments (0.08-0.45 s) where the subject falls to
+  10..70 px tall, stepping between levels every 2 frames. Events of their own, gated by the
+  activity curve like the effects', more with hits and fast motion; turning drops on doesn't
+  change any other effect's events.
+- Where it sits: after the time effects (so echo and mosh trails are blocky too), before the
+  frame effects (tears, blocks, JPEG, grain stay sharp on top) and before a plate (only the
+  subject goes blocky). The clean frame stays sharp, so body parts kept clean stay sharp. In
+  glitch.py's own renderer the same, except that with a plate its time effects run after the
+  blocks (they run on the composite there).
+
+### Per-axis layout box and canvas
+- **Box grow X / Y**, new in the editor (`--grow X[,Y]`), split in the node: grow the layout
+  box sideways and up / down separately (shares of its width / height per side). The glitch
+  can spread far to the sides without climbing above the head.
+- **Canvas padding X / Y** (`--pad X[,Y]`): the canvas padded by different shares of the
+  frame's width and height. Presets from before 2.1 (one `pad`) load as both.
+
+### Wave warp off by default
+- The wave warp now starts off: unticked in the editor, strength 0 in the node, and `--gain
+  wave=1` on the command line to have it. Presets that had it on keep it on (they store the
+  tick); new and reset settings, and command lines without `--gain wave=...`, render without it.
+
+### Interface
+- C interface ABI 9: `GcParams` gains `box_grow_y` (`box_grow` is now the horizontal share),
+  `res_lines` and `res_drops`; `GcStats` reports `res_block` (the block size used, 1 = full).
+  `GcParams`' default gains have the wave at 0. Show pose prints `LOW RES: n PX BLOCKS`; the
+  node's Debug log has `res=`. Update Glitcher.fuse and the library together.
+- `glitch.glitch()` and `glitch_native.glitch()` take `grow`, `lowres`, `drops` and a pair for
+  `pad`; `glitch.DEFAULT_GAINS` / `default_gain()` hold the defaults (a test keeps the native
+  binding's equal).
+
 ## 2.0.0 — 2026-11-26
 
 **Glitcher 2.0: one native engine for the app and for Fusion.** The editor, its renders and the

@@ -27,8 +27,9 @@ build: the node checks this and says so in the Console otherwise.
 | Group | What |
 |---|---|
 | top | Seed, Intensity, Tempo, Density, Bursts |
-| Timing and layout | Shot frames, **Layout box** (Automatic / This frame's subject / Whole shot / Follow the subject), Follow smoothing, Box grow, **Motion-reactive**, Rescan shot, **Hits**, Hit strength, Hit length, **Add hit here**, **Remove hit here**, **Appear at**, **Vanish at**, Appear / vanish length, **Appear here**, **Vanish here**, **Remove here** |
-| Effects | a strength per effect (1 default, 0 off, up to 3), Tint amount, JPEG quality |
+| Timing and layout | Shot frames, **Layout box** (Automatic / This frame's subject / Whole shot / Follow the subject), Follow smoothing, Box grow X / Y, **Motion-reactive**, Rescan shot, **Hits**, Hit strength, Hit length, **Add hit here**, **Remove hit here**, **Appear at**, **Vanish at**, Appear / vanish length, **Appear here**, **Vanish here**, **Remove here** |
+| Effects | a strength per effect (1 default, 0 off, up to 3; the wave warp starts at 0), Tint amount, JPEG quality, **Low res**, **Resolution drops** |
+| Effect sizes | a size per effect (1 default, 0.25-4 on the slider, 0.1-8 typed); none for Tint and Mosh |
 | 3D | **3D mode**, Yaw / Pitch / Roll (degrees; animatable), Lock to the turn, Camera distance, Volume depth, Tilted planes, **Pose file** (from `estimate_pose.py`), Pose smoothing, ignore the file's pitch / roll, unwrap yaw |
 | Body parts | **Landmarks file** (`<pose>_landmarks.csv`), *Glitch only* these parts (none ticked = everywhere), *Keep clean* these, *Per effect* (`mosh=head; jpeg=torso+arms`), edge softness |
 | Plate | Spill onto the plate |
@@ -88,10 +89,50 @@ Every mode but the last needs the **shot scan**: on the first render the node re
 of *Shot frames* once, which pauses Fusion for a moment (about the time it takes to play the
 range). The Console says how long it took. The scan is kept while Resolve runs; press **Rescan
 shot** after changing the key or the footage. Ranges over 3000 frames fall back to this
-frame's box. **Box grow** enlarges any of the boxes on every side (0.25 = a quarter of its
-size), so effects spread further still. With a plate, the box also sets how far *Spill*
+frame's box. **Box grow X** and **Box grow Y** enlarge any of the boxes sideways and up /
+down (0.25 = a quarter of its width / height on each side), so effects spread further still;
+X alone keeps a standing figure's glitch from climbing above the head. With a plate, the box also sets how far *Spill*
 reaches. Show pose prints the box used and which kind it is (`LAYOUT BOX … (WHOLE SHOT)`,
 `(FOLLOW)` or `(THIS FRAME)`); the Debug log has it as `layout=`.
+
+## Effect sizes
+
+**Effect sizes** sets how big each effect draws, separately from its strength (how much and
+how often). 2 = twice as big, 0.5 = half; the slider goes 0.25..4, typed values 0.1..8.
+
+| Effect | What the size changes |
+|---|---|
+| JPEG | the macroblocks: 8 × n px (n = the size rounded, at least 1), each 8 × 8 codec sample the mean of n × n pixels; the damaged area stays the same share of the body |
+| Blocks | width and height of the copied rectangles (and so how far they jump) |
+| Slices | the height of the torn strips (how far they shift stays with the strength) |
+| Wave | the height of the warped band, and with it the wavelength |
+| Sort | width and length of the sorted columns |
+| Smear | width and length of the streaks |
+| RGB split | how far the channels separate (in 3D also the depth parallax) |
+| Scanlines | the line spacing, and the dark lines get n px thick (always with a gap) |
+| Noise | grain of n × n px cells |
+| Echo | the height of the echo band, how far it reaches past the body, and how far the trails drift |
+| Stutter | the frozen band or block, and how far it jumps sideways |
+
+Tint is a colour wash and has no size. A mosh's look comes from the motion it replays: a bigger
+band changes little, because the band already covers the moving body, so it has no size
+either. Sizes are in layout-box terms like everything else, except the JPEG blocks, scanlines
+and grain, which are in pixels of the frame (as in a real codec or display), so a half-size
+viewer shows those relatively coarser.
+
+## Low resolution
+
+**Effects → Low res** draws the subject as if the layout box were only that many pixels tall
+(0 = full resolution; 64 is coarse, 200 subtle): the picture is averaged over square blocks,
+like a low-res frame scaled up without smoothing. The grid starts at the frame's corner, as a
+display's would, so it stays put while the subject moves through it. The size is in box heights,
+so a proxy or half-resolution viewer shows the same blocks, only smaller. **Resolution drops**
+(0..2) adds short moments, a few frames each, where the subject falls to 10..70 px tall and
+snaps back, stepping between levels every two frames; at 1 there is about one a second at full
+activity, more on hits and fast motion, fewer in the calm stretches of *Bursts*. The time effects'
+trails are blocky too; the frame effects (tears, blocks, JPEG, grain) draw at full resolution
+over the blocks, and parts kept clean stay sharp. With a plate only the subject turns blocky.
+Show pose prints `LOW RES: n PX BLOCKS` while it is on; the Debug log has `res=`.
 
 ## Motion-reactive
 

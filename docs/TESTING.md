@@ -281,6 +281,100 @@ take most of the rest. A mosh replays every frame since its event began, so the 
 for up to 24 earlier frames; the native renderer's processes keep up to 600 MB of decoded
 frames for that (playback workers 150 MB).
 
+### 2.1.0: low resolution, per-axis box and canvas
+
+`tests/test_lowres.py` runs on both renderers: the steady low resolution gives exact blocks
+on the canvas grid, half-size blocks on a half-size frame, sharp parts where they are kept
+clean, float / HDR frames, only the subject blocky on a plate; drops come and go (5..120 of 150
+frames at intensity 0.9) and are off at 0; padding per axis gives the right canvas; growing the
+box sideways spreads the glitch sideways; the wave is off by default (and the binding's default
+equals glitch.py's); the CLI parses X[,Y]; the editor writes the right options and reads old
+presets' single padding. The engine has its own unit tests for the blocks and the drop
+schedule, and end-to-end ones (exact blocks in 2D and rolled 3D, sharp protected parts, opaque
+on a plate, per-axis grow). The node's stand-in test checks the defaults, Box grow Y and Low res.
+
+### 2.2.0: effect sizes
+
+`tests/test_sizes.py` (both renderers): size 1 renders the same pixels as no size; blocks,
+slices, wave, sort, smear, echo and stutter change over 1.3x the pixels at size 2 than at 0.5;
+scanlines follow the sized period and thickness exactly; grain comes in 4 x 4 cells; JPEG at
+size 2 changes whole 16 px blocks on the 16 px grid; the RGB offset grows; the CLI rejects
+sizes for tint and mosh and out-of-range values; the editor writes `--scale` only for ticked
+effects with a size other than 1. The engine tests the same (size 1 = default for every frame
+effect, exact scanline rows, grain cells, 16 px JPEG blocks) and the node's stand-in test
+checks the defaults and that bigger blocks change more.
+
+### 2.2.1: the code audit
+
+Tools: vulture (unused Python), ruff (bug rules), clippy with pedantic / nursery lints
+(reviewed by category; the casts and float compares are deliberate), a scan for unused engine
+functions and Fuse inputs. Then:
+
+- **Datasets** (`/tmp`-generated, not in the repo): 1 x 1, 3 x 5, 257 x 131, 1600 x 40,
+  40 x 1200, opaque RGB, all-empty, empty frames mid-shot with the subject leaving the frame,
+  alpha at most 3/255, L, LA, palette, I;16, 16-bit RGBA, EXR with HDR values, numbering gaps
+  (`--use-numbers`), a unicode path with spaces, a still, a 4K still, a sequence whose frame
+  size changes. Each with 9 option sets (defaults, 3D + roll, every gain at 3, low res + drops,
+  every size at 8, every size at 0.1, grow + pad, hits / appear / vanish / follow / motion,
+  glitch pass + tint + tempo 4 + density 3) on both renderers: 342 runs, all fine but the
+  intended "all frames must have the same size" error.
+- **Fuzzing**: random `GcParams` (NaN, inf, huge, negative, odd bit masks, bad hit / appear
+  strings, landmarks with NaN), sizes down to 0 x 5, formats f32 / f16 / u16 / u8, negative
+  strides, history and plates of the wrong size, a matte or not; and random `glitch()` calls on
+  both renderers.
+- **The editor**, driven by random actions (any setting, invalid text in every typeable field,
+  undo / redo, play, render and cancel, reset, theme, panel, presets, copy CLI) on six datasets,
+  recording Tk callback exceptions; a scripted flow (render, play after render, cancel, render
+  again, undo, preset round trip of the 2.1 / 2.2 settings).
+- **Renderer agreement**: changed pixels per frame per effect over 8 seeds x 300 frames.
+
+Profile at 4K on 2 cores (native, per frame incl. conversions): nothing on 114 ms (engine copy
+and box scan 48 ms, straight <-> premultiplied 57 ms), defaults 235 ms, 3D + roll 478 ms, plate
+403 ms. Memory: 3.3 GB per worker at 4K with heavy time effects (Python renderer: 1.0 GB),
+because the engine converts every earlier frame it reads to a float canvas. Both fixed in 2.3.0
+(below).
+
+### 2.3.0: native memory
+
+Checked that nothing changes: the engine test `straight_8bit_history_renders_exactly_like_its_float_conversion`
+(through the C interface, 40 frames of every time effect) and `host_keys_need_fewer_frames_and_change_nothing`
+(a shot rendered in order with keys and only the frames asked for, from its start and from
+frame 37 as a render worker's chunk would, against no keys and every frame: same pixels, 240 ->
+46 frames asked); on the app side `test_8bit_earlier_frames_render_like_float_ones` and
+`test_frame_keys_ask_for_fewer_frames_same_pixels`; and the 30-frame 4K shot against 2.2.1's
+render: 0 of 30 frames differ. Peak memory of that render with a 150 / 300 / 600 MB decoded-frame
+cache: 0.94 / 0.99 / 1.23 GB, 45 / 40 / 34 s; the default stays 600 MB.
+
+### 2.3.1: EXR in half float
+
+`half_float_history_is_read_in_place_exactly` (engine: float16 earlier frames read in place =
+the same frames widened to float32 first, bit for bit), `test_exr_earlier_frames_go_as_half_float`
+(the conversion, echo / stutter within 1 / 255 of the float32 path, the EXR canvas size) and
+`test_exr_partial_render_matches_full`. 4K EXR, 20 frames, heavy time effects: float32 history
+3.01 GB / 186 s, half float 2.02 GB / 159 s; 0.007 % of the pixels differ by more than 0.5 / 255
+(mosh motion picks). What is left of the 2 GB is mostly the current frame in float32 several
+times over (the raw file values, the working copy, the engine's canvases, the EXR encode) and
+the 600 MB decoded-frame cache.
+
+### 2.3.2: EXR conversions in the engine library
+
+Engine: `workfmt::tests` (the pass-through gives back the file's half values bit for bit, padding
+included; the power is the correctly rounded one, against f64 `powf`, for all 417,446 values sampled
+(at most one ulp off is allowed, for near-ties); inf / NaN / negatives), `slice_conversions_match_the_scalar_ones`
+(F16C = the scalar half conversion for all 65,536 halves and every rounding boundary).
+`tests/test_exr_io.py`: loading = NumPy's within 1e-6 relative for linear / display,
+premultiplied / straight, half / float files with HDR, negatives, inf and soft alpha; saving
+keeps untouched pixels as the file's bits (half and float, padded or not) on both paths; files
+without alpha and data windows; the planner's alpha box = the old 8-bit test; the half-float
+earlier frames = rounding the float canvas; `gc_unpremultiply_keep` = the NumPy gather it
+replaced; half rounding = NumPy's astype. The editor's threaded `resize_work` gives identical
+arrays to the old one (checked on the 4K shot, values above 255 and negative alpha included).
+4K EXR, 20 frames, one process, 2 cores, against 2.3.1's source: strong time effects 92.6 s /
+1.22 GB -> 14.8 s / 0.78 GB, heaviest 127 s / 2.20 GB -> 25 s / 1.54 GB; 99.995 % of the
+pixels bit-identical, 0.00006 % differ by more than 0.5 / 255 (mosh motion picks).
+`test_numba.py::test_whole_render_identical[exr-float]` found the Linux fork hang (it timed out
+at 600 s); with spawned workers it passes.
+
 ## What is still not covered
 
 - **Real Resolve:** only through the contract once a recording exists (above). The panel's

@@ -103,7 +103,7 @@ fn needed_frames_are_exactly_enough() {
     for seed in [1u32, 8, 21] {
         let p = params(seed);
         for i in 0..120 {
-            let need = e.needed(&p, i as i64, W, H, i);
+            let need = e.needed(&p, i as i64, W, H, i, &[0; MAX_BACK + 1]);
             assert!(need.iter().all(|&k| k >= 1 && k <= i.min(MAX_BACK)));
             let (all, _) = s.render(&e, &p, i, &|_| true);
             let (some, _) = s.render(&e, &p, i, &|k| need.contains(&k));
@@ -166,4 +166,51 @@ fn bottom_up_memory_and_in_place_give_the_same_picture() {
     let _ = views.remove(i);
     e.render(&p, i as i64, v, &back, v);
     assert_eq!(inplace.data, want.data);
+}
+
+#[test]
+fn host_keys_need_fewer_frames_and_change_nothing() {
+    // the app names its frames (file, size, canvas); a mosh then needs its held frame, but the
+    // frames in between only while the motion through them isn't cached. Rendering a shot in
+    // order with keys and only the frames asked for gives the same pixels as without keys and
+    // every frame - also starting mid-shot (a render worker's chunk) and with two engines
+    use glitch_core::engine::Scene;
+    let mut s = Seq::new(90);
+    let mut views: Vec<View> = s.frames.iter_mut().map(|f| f.view()).collect();
+    let mut p = params(11);
+    p.gains[ECHO] = 0.0;
+    p.gains[STUTTER] = 0.0;
+    p.gains[MOSH] = 3.0;
+    let p = p.sane();
+    let key = |f: usize| 1000 + f as u64;
+    let (plain, keyed) = (Engine::new(), Engine::new());
+    let (mut asked_plain, mut asked_keyed, mut moshed) = (0, 0, 0);
+    for start in [0usize, 37] {
+        let kd = Engine::new();
+        for i in start..90 {
+            let all = plain.needed(&p, i as i64, W, H, i, &[0; MAX_BACK + 1]);
+            let back: Vec<Option<View>> = (1..=MAX_BACK).map(|k| (k <= i && all.contains(&k)).then(|| views[i - k])).collect();
+            let mut a = Frame::new(W, H);
+            let st = plain.render_scene(&p, i as i64, views[i], &back, a.view(), None, &Scene::default());
+            moshed += (st.events[2] > 0) as usize;
+            let mut keys = [0u64; MAX_BACK + 1];
+            for (k, kk) in keys.iter_mut().enumerate().take(i + 1) {
+                *kk = key(i - k);
+            }
+            let eng = if start == 0 { &keyed } else { &kd };
+            let few = eng.needed(&p, i as i64, W, H, i, &keys);
+            assert!(few.iter().all(|k| all.contains(k)), "frame {i}: keyed asks for {few:?}, plain {all:?}");
+            let back: Vec<Option<View>> = (1..=MAX_BACK).map(|k| (k <= i && few.contains(&k)).then(|| views[i - k])).collect();
+            let mut b = Frame::new(W, H);
+            let sc = Scene { frame_keys: keys, ..Default::default() };
+            eng.render_scene(&p, i as i64, views[i], &back, b.view(), None, &sc);
+            assert!(a.data == b.data, "frame {i} (from {start}) differs with keys");
+            asked_plain += all.len();
+            asked_keyed += few.len();
+        }
+        let _ = &mut views;
+    }
+    assert!(moshed > 20, "only {moshed} moshed frames");
+    assert!(asked_keyed * 3 < asked_plain, "keys should cut the frames asked for: {asked_keyed} vs {asked_plain}");
+    println!("frames asked for: {asked_plain} without keys, {asked_keyed} with");
 }

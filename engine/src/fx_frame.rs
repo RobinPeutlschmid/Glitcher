@@ -98,14 +98,13 @@ const BT: usize = 64;
 pub struct Before {
     v: View,
     tw: usize,
-    th: usize,
     tiles: Vec<OnceLock<Box<[f32]>>>,
 }
 
 impl Before {
     pub fn new(v: &View) -> Before {
         let (tw, th) = (v.w.div_ceil(BT), v.h.div_ceil(BT));
-        Before { v: *v, tw, th, tiles: (0..tw * th).map(|_| OnceLock::new()).collect() }
+        Before { v: *v, tw, tiles: (0..tw * th).map(|_| OnceLock::new()).collect() }
     }
 
     /// Save the (not yet saved) tiles under `r` from the live picture.
@@ -150,9 +149,6 @@ impl Before {
     #[inline]
     pub fn alpha(&self, x: i64, y: i64) -> f32 {
         self.px(x, y)[3]
-    }
-    pub fn tiles_wide(&self) -> (usize, usize) {
-        (self.tw, self.th)
     }
 }
 
@@ -442,7 +438,11 @@ pub fn jpeg(c: &Ctx, out: &View, area: &mut Area) -> usize {
         return 0;
     }
     let (w, h) = (out.w, out.h);
-    let (gh, gw) = (h / 8, w / 8);
+    // size: the codec's 8 x 8 blocks drawn k x k pixels per sample (bigger macroblocks)
+    let k = (round_even(c.scale(JPEG)) as usize).max(1);
+    let bs = 8 * k;
+    let bsf = bs as f64;
+    let (gh, gw) = (h / bs, w / bs);
     if gh < 2 || gw < 2 {
         return 0;
     }
@@ -459,15 +459,15 @@ pub fn jpeg(c: &Ctx, out: &View, area: &mut Area) -> usize {
         let p = &ev.p;
         let (i0, rows, xwin) = match &ev.pl {
             None => {
-                let i0 = (clipf(((y0 as f64 + p[1] * bh) / 8.0).floor(), 0.0, (gh - 1) as f64) as usize) * gw
-                    + clipf(((x0 as f64 + p[0] * bw) / 8.0).floor(), 0.0, (gw - 1) as f64) as usize;
-                (i0, 1.0 + p[2] * 0.15 * bh / 8.0, None)
+                let i0 = (clipf(((y0 as f64 + p[1] * bh) / bsf).floor(), 0.0, (gh - 1) as f64) as usize) * gw
+                    + clipf(((x0 as f64 + p[0] * bw) / bsf).floor(), 0.0, (gw - 1) as f64) as usize;
+                (i0, 1.0 + p[2] * 0.15 * bh / bsf, None)
             }
             Some(pl) => {
-                let xw = (((pl.sx - pl.xr).max(0.0) / 8.0).floor() as i64, ((pl.sx + pl.xr) / 8.0).floor() as i64);
-                let i0 = (clipf((pl.sy / 8.0).floor(), 0.0, (gh - 1) as f64) as usize) * gw
+                let xw = (((pl.sx - pl.xr).max(0.0) / bsf).floor() as i64, ((pl.sx + pl.xr) / bsf).floor() as i64);
+                let i0 = (clipf((pl.sy / bsf).floor(), 0.0, (gh - 1) as f64) as usize) * gw
                     + clipf(xw.0 as f64, 0.0, (gw - 1) as f64) as usize;
-                (i0, 1.0 + p[2] * 0.15 * bh / 8.0 * pl.s * pl.vy, Some(xw))
+                (i0, 1.0 + p[2] * 0.15 * bh / bsf * pl.s * pl.vy, Some(xw))
             }
         };
         let i1 = (i0 + (rows * gw as f64 * e) as usize).min(gh * gw);
@@ -514,10 +514,19 @@ pub fn jpeg(c: &Ctx, out: &View, area: &mut Area) -> usize {
         let mut cap = 1f32;
         for v in 0..8 {
             for uu in 0..8 {
-                let p = snap.px((bx * 8 + uu) as i64, (by * 8 + v) as i64);
-                let px = if p[3] > 0.0 { let st = straight(p); [st[0] * 255.0, st[1] * 255.0, st[2] * 255.0] } else { mean };
-                cap = cap.max(px[0].max(px[1]).max(px[2]) / 255.0);
-                s[v * 8 + uu] = px;
+                // one sample = the mean of its k x k pixels (k = 1: the pixel)
+                let mut acc = [0f32; 3];
+                for dy in 0..k {
+                    for dx in 0..k {
+                        let p = snap.px((bx * bs + uu * k + dx) as i64, (by * bs + v * k + dy) as i64);
+                        let px = if p[3] > 0.0 { let st = straight(p); [st[0] * 255.0, st[1] * 255.0, st[2] * 255.0] } else { mean };
+                        cap = cap.max(px[0].max(px[1]).max(px[2]) / 255.0);
+                        for ch in 0..3 {
+                            acc[ch] += px[ch];
+                        }
+                    }
+                }
+                s[v * 8 + uu] = if k == 1 { acc } else { let n = (k * k) as f32; [acc[0] / n, acc[1] / n, acc[2] / n] };
             }
         }
         (s, cap)
@@ -542,7 +551,7 @@ pub fn jpeg(c: &Ctx, out: &View, area: &mut Area) -> usize {
         }
         let (r0, r1) = (blocks[0].0, blocks[blocks.len() - 1].0);
         let (c0, c1) = blocks.iter().fold((gw, 0), |(a, b), k| (a.min(k.1), b.max(k.1)));
-        let wr = Rect::new(r0 * 8, (r1 + 1) * 8, c0 * 8, (c1 + 1) * 8);
+        let wr = Rect::new(r0 * bs, (r1 + 1) * bs, c0 * bs, (c1 + 1) * bs);
         // where junk may spill past the silhouette: the visible pixels grown by `bleed`, only
         // around this run (before it writes)
         let da = wr.intersect(spill_area);
@@ -559,11 +568,11 @@ pub fn jpeg(c: &Ctx, out: &View, area: &mut Area) -> usize {
             .map(|r| blocks.iter().filter(|b| b.0 == r).collect())
             .collect();
         spans(out, wr, |y, row| {
-            let br = &by_row[y / 8 - r0];
+            let br = &by_row[y / bs - r0];
             for (_, bx, res, cap) in br.iter() {
-                for uu in 0..8 {
-                    let x = bx * 8 + uu;
-                    let i = (y % 8) * 8 + uu;
+                for uu in 0..bs {
+                    let x = bx * bs + uu;
+                    let i = ((y % bs) / k) * 8 + uu / k;
                     let mut rgb = res[i];
                     for v in rgb.iter_mut() {
                         *v = (*v / 255.0).clamp(0.0, *cap);
@@ -598,6 +607,7 @@ pub fn blocks(c: &Ctx, out: &View, area: &mut Area) -> usize {
     let (x0, y0, _, _) = c.bbox;
     let (bw, bh) = bbox_wh(c);
     let am = amp(c);
+    let sc = c.scale(BLOCKS);
     let snap = area.store();
     let mut n = 0;
     for ev in &evs {
@@ -606,8 +616,8 @@ pub fn blocks(c: &Ctx, out: &View, area: &mut Area) -> usize {
         let (bwid, bhei, sx, sy, dx, dy);
         match &ev.pl {
             None => {
-                bwid = ((bw * (0.04 + 0.20 * p[2])) as usize).max(2).min(w);
-                bhei = ((bh * (0.01 + 0.07 * p[3])) as usize).max(2).min(h);
+                bwid = ((bw * (0.04 + 0.20 * p[2]) * sc) as usize).max(2).min(w);
+                bhei = ((bh * (0.01 + 0.07 * p[3]) * sc) as usize).max(2).min(h);
                 sx = clipf(x0 as f64 + p[0] * (bw - bwid as f64).max(1.0), 0.0, (w - bwid) as f64) as i64;
                 sy = clipf(y0 as f64 + p[1] * (bh - bhei as f64).max(1.0), 0.0, (h - bhei) as f64) as i64;
                 dx = clipf(sx as f64 + (p[4] - 0.5) * 5.0 * bwid as f64 * am * j, 0.0, (w - bwid) as f64) as usize;
@@ -615,7 +625,7 @@ pub fn blocks(c: &Ctx, out: &View, area: &mut Area) -> usize {
             }
             Some(pl) => {
                 // the block's size and its offset live on the plane, then are projected
-                let (wl, hl) = (bw * (0.04 + 0.20 * p[2]), bh * (0.01 + 0.07 * p[3]));
+                let (wl, hl) = (bw * (0.04 + 0.20 * p[2]) * sc, bh * (0.01 + 0.07 * p[3]) * sc);
                 bwid = ((wl * pl.ax.abs() * pl.s) as usize).max(2).min(w);
                 bhei = ((hl * pl.s * pl.vy) as usize).max(2).min(h);
                 sx = clipf(pl.sx - bwid as f64 / 2.0, 0.0, (w - bwid) as f64) as i64;
@@ -665,13 +675,14 @@ pub fn slices(c: &Ctx, out: &View, area: &mut Area) -> usize {
     // (y, rows, dx, window): a whole-width row shift, or (3D) a window of the plane's width cut
     // out and pasted dx further
     let mut plans: Vec<SlicePlan> = Vec::new();
+    let sc = c.scale(SLICES);                       // the strips' height
     for ev in &evs {
         let p = &ev.p;
         let sign = if p[3] < 0.5 { -1.0 } else { 1.0 };
         let u = sign * bw * (0.02 + 0.14 * p[2]) * am * env(ev.u) * ev.g * (0.35 + 0.65 * c.held(ev, 0, 3));
         match &ev.pl {
             None => {
-                let sh = ((bh * (0.003 + 0.04 * p[1] * p[1])) as usize).max(1);
+                let sh = ((bh * (0.003 + 0.04 * p[1] * p[1]) * sc) as usize).max(1);
                 let y = clipf(y0 as f64 + p[0] * (bh - sh as f64).max(1.0), 0.0, (h - 1) as f64) as usize;
                 let dx = u as i64;                                      // int(): toward zero
                 if dx != 0 {
@@ -679,7 +690,7 @@ pub fn slices(c: &Ctx, out: &View, area: &mut Area) -> usize {
                 }
             }
             Some(pl) => {
-                let sh = ((bh * (0.003 + 0.04 * p[1] * p[1]) * pl.s * pl.vy) as usize).max(1);
+                let sh = ((bh * (0.003 + 0.04 * p[1] * p[1]) * sc * pl.s * pl.vy) as usize).max(1);
                 let y = clipf(pl.sy - sh as f64 / 2.0, 0.0, (h - 1) as f64) as usize;
                 let dx = (pl.s * u * (pl.ax + pl.rho * pl.nx)) as i64;  // projected 3-D displacement
                 let xa = clipf(pl.sx - pl.xr, 0.0, w as f64) as usize;
@@ -739,19 +750,20 @@ pub fn wave(c: &Ctx, out: &View, area: &mut Area) -> usize {
     let (_, y0, _, _) = c.bbox;
     let (bw, bh) = bbox_wh(c);
     let am = amp(c);
+    let sc = c.scale(WAVE);                         // the band's height (and so its wavelength)
     let mut n = 0;
     for ev in &evs {
         let p = &ev.p;
         let (hb, y) = match &ev.pl {
             None => {
-                let hb = ((bh * (0.08 + 0.25 * p[1])) as usize).max(8);
+                let hb = ((bh * (0.08 + 0.25 * p[1]) * sc) as usize).max(8);
                 (hb, clipf(y0 as f64 + p[0] * (bh - hb as f64).max(1.0), 0.0, (h - 1) as f64) as usize)
             }
             Some(pl) => {
                 if pl.xr < 2.0 {
                     continue;
                 }
-                let hb = ((bh * (0.08 + 0.25 * p[1]) * pl.s * pl.vy) as usize).max(8);
+                let hb = ((bh * (0.08 + 0.25 * p[1]) * sc * pl.s * pl.vy) as usize).max(8);
                 (hb, clipf(pl.sy - hb as f64 / 2.0, 0.0, (h - 1) as f64) as usize)
             }
         };
@@ -816,21 +828,22 @@ pub fn sort(c: &Ctx, out: &View, area: &mut Area) -> usize {
     let (w, h) = (out.w, out.h);
     let (x0, y0, _, _) = c.bbox;
     let (bw, bh) = bbox_wh(c);
+    let sc = c.scale(SORT);                         // the sorted columns' width and length
     let mut n = 0;
     for ev in &evs {
         let p = &ev.p;
         let (bwid, xa, ya, l);
         match &ev.pl {
             None => {
-                bwid = ((bw * (0.01 + 0.07 * p[1])) as usize).max(1).min(w);
+                bwid = ((bw * (0.01 + 0.07 * p[1]) * sc) as usize).max(1).min(w);
                 xa = clipf(x0 as f64 + p[0] * (bw - bwid as f64).max(1.0), 0.0, (w - bwid) as f64) as usize;
                 ya = clipf(y0 as f64 + p[2] * 0.8 * bh, 0.0, (h - 1) as f64) as usize;
-                l = (bh * (0.1 + 0.4 * p[3]) * env(ev.u) * ev.g) as usize;      // the sorted run grows/retracts
+                l = (bh * (0.1 + 0.4 * p[3]) * sc * env(ev.u) * ev.g) as usize;      // the sorted run grows/retracts
             }
             Some(pl) => {
-                bwid = ((bw * (0.01 + 0.07 * p[1]) * pl.ax.abs() * pl.s) as usize).max(1).min(w);
+                bwid = ((bw * (0.01 + 0.07 * p[1]) * sc * pl.ax.abs() * pl.s) as usize).max(1).min(w);
                 xa = clipf(pl.sx - bwid as f64 / 2.0, 0.0, (w - bwid) as f64) as usize;
-                l = (bh * (0.1 + 0.4 * p[3]) * env(ev.u) * ev.g * pl.s * pl.vy) as usize;
+                l = (bh * (0.1 + 0.4 * p[3]) * sc * env(ev.u) * ev.g * pl.s * pl.vy) as usize;
                 ya = clipf(pl.sy - l as f64 / 2.0, 0.0, (h - 1) as f64) as usize;
             }
         }
@@ -881,6 +894,7 @@ pub fn smear(c: &Ctx, out: &View, area: &mut Area) -> usize {
     let (x0, _, _, _) = c.bbox;
     let (bw, bh) = bbox_wh(c);
     let am = amp(c);
+    let sc = c.scale(SMEAR);                        // the streaks' width and length
     let snap = area.store();
     let mut n = 0;
     for ev in &evs {
@@ -888,14 +902,14 @@ pub fn smear(c: &Ctx, out: &View, area: &mut Area) -> usize {
         let (width, x, l);
         match &ev.pl {
             None => {
-                width = ((bw * (0.002 + 0.012 * p[1] * p[1])) as usize).max(1).min(w);
+                width = ((bw * (0.002 + 0.012 * p[1] * p[1]) * sc) as usize).max(1).min(w);
                 x = clipf(x0 as f64 + p[0] * bw, 0.0, (w - width) as f64) as usize;
-                l = (bh * (0.08 + 0.5 * p[5]) * am * env(ev.u) * ev.g) as usize;
+                l = (bh * (0.08 + 0.5 * p[5]) * sc * am * env(ev.u) * ev.g) as usize;
             }
             Some(pl) => {
-                width = ((bw * (0.002 + 0.012 * p[1] * p[1]) * pl.s) as usize).max(1).min(w);
+                width = ((bw * (0.002 + 0.012 * p[1] * p[1]) * sc * pl.s) as usize).max(1).min(w);
                 x = clipf(pl.sx - width as f64 / 2.0, 0.0, (w - width) as f64) as usize;
-                l = (bh * (0.08 + 0.5 * p[5]) * am * env(ev.u) * ev.g * pl.s * pl.vy) as usize;
+                l = (bh * (0.08 + 0.5 * p[5]) * sc * am * env(ev.u) * ev.g * pl.s * pl.vy) as usize;
             }
         }
         if l < 2 {
@@ -950,12 +964,13 @@ pub fn split(c: &Ctx, out: &View, ar: &mut Area) -> usize {
     let w = out.w as f64;
     let ph = u(&[c.p.seed as u64, SPLIT as u64 + 1, 0, 0]) * TAU;
     let gate = (c.p.intensity * 5.0).min(1.0) * c.gain(SPLIT);
-    let am = w * (0.002 + 0.02 * c.p.intensity) * (0.35 + 0.65 * c.act) * gate;   // 0 at intensity 0
+    let sc = c.scale(SPLIT);                        // how far the channels separate
+    let am = w * (0.002 + 0.02 * c.p.intensity) * (0.35 + 0.65 * c.act) * gate * sc;   // 0 at intensity 0
     let wob = am * (0.7 + 0.3 * sin(TAU * 0.7 * c.t + ph));
     // 3D: the channels as depth layers (R in front, B behind) give a parallax as the camera turns
     let (mut pxf, mut pyf) = (0.0, 0.0);
     if let Some(sp) = &c.space {
-        let k = (c.bbox.2 - c.bbox.0) as f64 * (0.015 + 0.05 * c.p.intensity);
+        let k = (c.bbox.2 - c.bbox.0) as f64 * (0.015 + 0.05 * c.p.intensity) * sc;
         (pxf, pyf) = (k * sp.right[2] * gate, k * sp.up[2] * gate);    // screen image of a depth step
         if sp.roll != 0.0 {
             let (cr, sr) = (cos(sp.roll), sin(sp.roll));
@@ -1019,11 +1034,14 @@ pub fn scanlines(c: &Ctx, out: &View, cbox: &Rect) -> usize {
     if gs <= 0.0 || cbox.is_empty() {
         return 0;
     }
-    let period = (round_even(out.h as f64 / 300.0) as usize).max(2);
+    // size: the line spacing, and the dark lines get as many pixels thick (always some gap)
+    let sc = c.scale(SCANLINES);
+    let period = (round_even(out.h as f64 / 300.0 * sc) as usize).max(2);
+    let thick = (round_even(sc) as usize).clamp(1, period - 1);
     let dark = (1.0 - (0.15 + 0.35 * c.p.intensity) * gs).max(0.0) as f32;
     let flicker = (1.0 - 0.06 * c.p.intensity * gs * vnoise(c.p.seed as u64, 2, c.t * 18.0)).max(0.0) as f32;
     spans(out, *cbox, |y, row| {
-        let f = if y % period == 0 { dark * flicker } else { flicker };
+        let f = if y % period < thick { dark * flicker } else { flicker };
         for v in row.s.chunks_mut(4) {
             v[0] *= f;
             v[1] *= f;
@@ -1040,6 +1058,7 @@ pub fn noise(c: &Ctx, out: &View, cbox: &Rect) -> usize {
     }
     let sigma = ((3.0 + 10.0 * c.p.intensity) * gn / 255.0) as f32;
     let (seed, fi) = (c.p.seed as u64, c.fi as u64);
+    let cell = (round_even(c.scale(NOISE)) as usize).max(1);       // grain size in pixels
     spans(out, *cbox, |y, row| {
         for x in cbox.x0..cbox.x1 {
             let mut p = row.get(x);
@@ -1048,7 +1067,7 @@ pub fn noise(c: &Ctx, out: &View, cbox: &Rect) -> usize {
                 continue;
             }
             // fresh grain per frame, one value per pixel for all three channels (as glitch.py)
-            let n = gauss(hash(&[seed, NOISE as u64 + 1, 0x6E, fi, x as u64, y as u64])) * sigma;
+            let n = gauss(hash(&[seed, NOISE as u64 + 1, 0x6E, fi, (x / cell) as u64, (y / cell) as u64])) * sigma;
             for v in p.iter_mut().take(3) {
                 let old = *v;
                 // straight + n, premultiplied; clipped to the displayable range as glitch.py's
@@ -1103,13 +1122,3 @@ fn run_fx(fx: usize, c: &Ctx, out: &View, area: &mut Area, shared: bool) -> usiz
     }
 }
 
-/// All frame effects in glitch.py's order (2-D placement). Returns events / effects applied.
-pub fn run_all(c: &Ctx, out: &View, cbox: &mut Rect) -> [usize; 10] {
-    let mut n = [0usize; 10];
-    let mut area = Area::new(*cbox);
-    for (fx, v) in n.iter_mut().enumerate() {
-        *v = run_one(fx, c, out, &mut area);
-    }
-    *cbox = area.cbox;
-    n
-}

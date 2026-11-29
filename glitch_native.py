@@ -18,6 +18,7 @@ app's whole-shot layout box (layout="shot"), hits (hits="48, 112:0.6") and appea
 from __future__ import annotations
 
 import ctypes as C
+import math
 import os
 import sys
 from pathlib import Path
@@ -28,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 EFFECTS = ["jpeg", "blocks", "slices", "wave", "sort", "smear", "split", "tint", "scanlines",
            "noise", "echo", "stutter", "mosh"]
 MAX_BACK = 24
-ABI = 8
+ABI = 11
 PARTS = ("face", "head", "torso", "arms", "hands", "legs", "feet")
 
 
@@ -52,12 +53,21 @@ class GcParams(C.Structure):
                 ("appear", C.c_char_p), ("vanish", C.c_char_p), ("trans_len", C.c_double),
                 # from the shot scan; a frame planned by the host
                 ("follow", C.c_double), ("motion", C.c_double), ("reveal_set", C.c_int32),
-                ("reveal_idx", C.c_int32), ("reveal_set_q", C.c_double), ("landmarks", C.POINTER(C.c_double))]
+                ("reveal_idx", C.c_int32), ("reveal_set_q", C.c_double), ("landmarks", C.POINTER(C.c_double)),
+                # ABI 9: the layout box grown per axis (box_grow = sideways), low resolution
+                ("box_grow_y", C.c_double), ("res_lines", C.c_double), ("res_drops", C.c_double),
+                # ABI 10: per effect sizes
+                ("scales", C.c_double * 13),
+                # ABI 11: keys naming this frame and the 24 before it (motion cached by them)
+                ("frame_keys", C.POINTER(C.c_uint64))]
 
 
 class GcImage(C.Structure):
     _fields_ = [("ptr", C.c_void_p), ("width", C.c_int32), ("height", C.c_int32),
-                ("stride", C.c_int64), ("format", C.c_int32), ("reserved", C.c_int32)]
+                ("stride", C.c_int64), ("format", C.c_int32), ("flags", C.c_int32)]
+
+
+IMG_STRAIGHT = 1          # GcImage flag: 8-bit straight alpha (earlier frames only)
 
 
 class GcStats(C.Structure):
@@ -66,7 +76,7 @@ class GcStats(C.Structure):
                 ("flags", C.c_int32), ("warn", C.c_int32), ("has_view", C.c_int32), ("_pad", C.c_int32),
                 ("view", C.c_double * 4), ("hit", C.c_double), ("reveal", C.c_int32), ("_pad3", C.c_int32),
                 ("reveal_q", C.c_double), ("motion", C.c_double), ("layout_from", C.c_int32),
-                ("_pad4", C.c_int32)]
+                ("res_block", C.c_int32)]
 
 
 LIB_NAME = {"win32": "glitch_core.dll", "darwin": "libglitch_core.dylib"}.get(sys.platform, "libglitch_core.so")
@@ -110,6 +120,16 @@ def load(path=None):
                                    C.c_int32, C.c_int32]
     lib.gc_unpremultiply.argtypes = [C.POINTER(GcImage), C.c_int32, C.c_int32, C.c_int32, C.c_int32, C.c_void_p,
                                      C.c_int64, C.c_int32]
+    if hasattr(lib, "gc_planes_to_work"):                     # 2.3.2: EXR working-format conversions
+        P4 = C.POINTER(C.c_void_p)
+        lib.gc_planes_to_work.argtypes = [P4, C.POINTER(C.c_int32), C.POINTER(C.c_int64), C.c_int32, C.c_int32,
+                                          C.c_int32, C.c_void_p, C.c_int64]
+        lib.gc_work_to_planes.argtypes = [C.c_void_p, C.c_int32, C.c_int32, C.c_int64, C.c_int32, C.c_void_p,
+                                          C.c_int32, C.c_int32, C.c_int64, C.c_int32, C.c_int32, P4,
+                                          C.POINTER(C.c_int32), C.POINTER(C.c_int64), P4, C.c_int32, C.c_int64]
+        lib.gc_unpremultiply_keep.argtypes = [C.POINTER(GcImage), C.POINTER(GcImage), C.c_int32, C.c_int32,
+                                              C.c_int32, C.c_int32, C.c_void_p, C.c_int64, C.c_void_p, C.c_int32,
+                                              C.c_int32, C.c_int64, C.c_int32, C.c_int32]
     lib.gc_parse_parts.argtypes = [C.c_void_p, C.c_char_p]
     lib.gc_parse_targets.argtypes = [C.c_void_p, C.c_char_p, C.POINTER(C.c_uint32)]
     return lib
@@ -150,8 +170,15 @@ def from_premul(p: np.ndarray, as_uint8: bool = True) -> np.ndarray:
 
 
 def _image(arr: np.ndarray) -> GcImage:
-    assert arr.dtype == np.float32 and arr.flags.c_contiguous and arr.ndim == 3 and arr.shape[2] == 4
+    """A premultiplied float32 array, or (earlier frames only) an 8-bit straight-alpha or a
+    premultiplied half-float one."""
+    assert arr.dtype in (np.float32, np.uint8, np.float16) and arr.flags.c_contiguous and arr.ndim == 3 \
+        and arr.shape[2] == 4
     h, w = arr.shape[:2]
+    if arr.dtype == np.uint8:
+        return GcImage(arr.ctypes.data, w, h, 4 * w, 3, IMG_STRAIGHT)
+    if arr.dtype == np.float16:
+        return GcImage(arr.ctypes.data, w, h, 4 * w, 1, 0)
     return GcImage(arr.ctypes.data, w, h, 4 * w, 0, 0)
 
 
@@ -172,8 +199,10 @@ class Engine:
                depth=0.35, tilt=0.25, pose_path=None, pose_smooth=0.0, pose_unwrap=False, no_pose_pitch=False,
                no_pose_roll=False, track_offset=0.0, landmarks_path=None, only=(), protect=(), targets=None,
                feather=1.0, spill=0.05, overlay=False, layout=None, box_grow=0.0, hits="", hit_len=0.5,
-               appear="", vanish="", trans_len=1.0, reveal=None, landmarks=None):
-        g = [1.0] * 13
+               appear="", vanish="", trans_len=1.0, reveal=None, landmarks=None, lowres=0.0, drops=0.0,
+               scales=None, frame_keys=None):
+        """box_grow: a number (both axes) or (x, y). Gains not given are the defaults (1; the wave 0)."""
+        g = [DEFAULT_GAINS.get(fx, 1.0) for fx in EFFECTS]
         for k, v in (gains or {}).items():
             g[EFFECTS.index(k)] = float(v)
         t = [0] * 13
@@ -186,8 +215,18 @@ class Engine:
                      int(bool(mode3d)), flags, yaw, pitch, roll, lock, cam_dist or 0.0, depth, tilt, pose_smooth,
                      track_offset, enc(pose_path), enc(landmarks_path), part_bits(only), part_bits(protect),
                      (C.c_uint32 * 13)(*t), int(bool(overlay)), feather, spill,
-                     0 if layout is None else 1, 0, (C.c_double * 4)(*(layout or (0, 0, 0, 0))), box_grow,
+                     0 if layout is None else 1, 0, (C.c_double * 4)(*(layout or (0, 0, 0, 0))), _xy(box_grow)[0],
                      enc(hits), hit_len, enc(appear), enc(vanish), trans_len)
+        p.box_grow_y = _xy(box_grow)[1]
+        p.res_lines, p.res_drops = max(0.0, float(lowres or 0.0)), max(0.0, float(drops or 0.0))
+        sz = [1.0] * 13
+        for k, v in (scales or {}).items():
+            sz[EFFECTS.index(k)] = float(v)
+        p.scales = (C.c_double * 13)(*sz)
+        if frame_keys is not None and any(frame_keys):
+            keys = (C.c_uint64 * (MAX_BACK + 1))(*[int(k) & 0xFFFFFFFFFFFFFFFF for k in frame_keys])
+            p._keys = keys                                # kept alive with the params
+            p.frame_keys = keys
         if reveal is not None:                            # glitch.py's reveal tuple, as planned
             kind = str(reveal[0])
             p.reveal_set = {"hidden": 4, "in": 2, "out": 3}.get(kind, 1)
@@ -211,8 +250,9 @@ class Engine:
         return (self.lib.gc_last_error(self._e) or b"").decode("utf-8", "replace")
 
     def render_premul(self, cur: np.ndarray, back: dict, frame: int, p: GcParams, plate=None, matte=False):
-        """cur: premultiplied float32 (h, w, 4); back: {k: premultiplied frame k back}; plate:
-        premultiplied float32 background or None. matte=True: also the glitch matte (h, w)."""
+        """cur: premultiplied float32 (h, w, 4); back: {k: frame k back: premultiplied float32, or
+        uint8 straight alpha (read in place, no float copy)}; plate: premultiplied float32
+        background or None. matte=True: also the glitch matte (h, w)."""
         hist = (GcImage * MAX_BACK)()
         for k, arr in back.items():
             if 1 <= k <= MAX_BACK and arr is not None:
@@ -295,6 +335,77 @@ def unavailable_reason() -> str:
     return _FAILED or ""
 
 
+# glitch.py's defaults: every effect at 1 but these (off unless asked for); kept equal by a test
+DEFAULT_GAINS = {"wave": 0.0}
+
+
+# --------------------------------------------------------------------------- EXR working format
+# glitch.py reads an EXR as channel planes and works on straight, display-encoded RGBA 0..255
+# (see glitch.exr_to_work). These are the same conversions on the engine's threads (one pass
+# each way instead of ~10 numpy passes and np.power): glitch.py uses them whenever the library
+# is here, whichever renderer draws the frames.
+EXR_LINEAR, EXR_PREMUL = 1, 2
+
+
+def has_exr_io() -> bool:
+    """Whether this library has the EXR conversions (2.3.2 and later)."""
+    return available() and hasattr(engine().lib, "gc_planes_to_work")
+
+
+def _plane_args(planes):
+    """(pointers, formats, strides) of four 2-D half / float planes (None = a missing alpha)."""
+    ptrs, fmts, strides = (C.c_void_p * 4)(), (C.c_int32 * 4)(), (C.c_int64 * 4)()
+    for c, pl in enumerate(planes):
+        if pl is None:
+            continue
+        assert pl.ndim == 2 and pl.dtype in (np.float16, np.float32) and pl.strides[1] == pl.itemsize
+        ptrs[c] = pl.ctypes.data
+        fmts[c] = 1 if pl.dtype == np.float16 else 0
+        strides[c] = pl.strides[0] // pl.itemsize
+    return ptrs, fmts, strides
+
+
+def exr_planes_to_work(planes, flags: int) -> np.ndarray:
+    """Four planes (R, G, B, A; A may be None) -> the working image, float32 (H, W, 4)."""
+    h, w = planes[0].shape
+    out = np.empty((h, w, 4), np.float32)
+    ptrs, fmts, strides = _plane_args(planes)
+    if engine().lib.gc_planes_to_work(ptrs, fmts, strides, w, h, flags, out.ctypes.data, 4 * w) != 0:
+        raise ValueError("bad EXR planes")
+    return out
+
+
+def work_to_exr_planes(work: np.ndarray, flags: int, dtype, src=None, raw=None, pad=(0, 0)) -> list:
+    """The working image (H, W, 4) -> four planes of `dtype` (float16 / float32). With `src` (the
+    working image the frame was rendered from) and `raw` (that file's planes) pixels the render
+    left as they were get the file's own values; `pad` = (py, px), where src sits in work."""
+    work = np.ascontiguousarray(work, np.float32)
+    h, w = work.shape[:2]
+    outs = [np.empty((h, w), dtype) for _ in range(4)]
+    optr = (C.c_void_p * 4)(*[o.ctypes.data for o in outs])
+    if src is not None:
+        src = np.ascontiguousarray(src, np.float32)
+        sh, sw = src.shape[:2]
+        rp, rf, rs = _plane_args(raw)
+        sargs = (src.ctypes.data, sw, sh, 4 * sw, int(pad[1]), int(pad[0]), rp, rf, rs)
+    else:
+        sargs = (None, 0, 0, 0, 0, 0, None, None, None)
+    r = engine().lib.gc_work_to_planes(work.ctypes.data, w, h, 4 * w, flags, *sargs, optr,
+                                       1 if np.dtype(dtype) == np.float16 else 0, w)
+    if r != 0:
+        raise ValueError("bad frame for the EXR conversion")
+    return outs
+
+
+def _xy(v) -> tuple[float, float]:
+    """A number (both axes) or an (x, y) pair -> (x, y), as glitch.pad_xy."""
+    if isinstance(v, (tuple, list, np.ndarray)):
+        x = float(v[0]) if len(v) else 0.0
+        return max(0.0, x), max(0.0, float(v[1]) if len(v) > 1 else x)
+    x = max(0.0, float(v or 0.0))
+    return x, x
+
+
 def _straight(img, is_float: bool) -> np.ndarray:
     """glitch.py's frame (PIL image, or float32 0..255 array) as a contiguous straight RGBA array."""
     if is_float:
@@ -302,17 +413,54 @@ def _straight(img, is_float: bool) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(img if img.mode == "RGBA" else img.convert("RGBA")))
 
 
-def _canvas(lib, img, size, at) -> np.ndarray:
-    """img premultiplied into a zero float32 canvas of `size` (w, h) at `at` (x, y): the padding
-    and the conversion in one pass, on the engine's threads."""
+def _canvas(lib, img, size, at, dtype=np.float32) -> np.ndarray:
+    """img premultiplied into a zero float32 (or float16) canvas of `size` (w, h) at `at` (x, y):
+    the padding and the conversion in one pass, on the engine's threads."""
     is_float = isinstance(img, np.ndarray)
     a = _straight(img, is_float)
     h, w = a.shape[:2]
     full = (w, h) == tuple(size)
-    out = (np.empty if full else np.zeros)((size[1], size[0], 4), np.float32)   # padding stays zero
+    out = (np.empty if full else np.zeros)((size[1], size[0], 4), dtype)   # padding stays zero
     r = lib.gc_premultiply(a.ctypes.data, w, h, 4 * w, 0 if is_float else 3, C.byref(_image(out)), at[0], at[1])
+    if r != 0 and dtype == np.float16:                       # a library before 2.3.2: no half output
+        return _canvas(lib, img, size, at).astype(np.float16)
     if r != 0:
         raise ValueError(f"frame of {w}x{h} doesn't fit the {size[0]}x{size[1]} canvas at {at}")
+    return out
+
+
+def engine_frame(img):
+    """A decoded frame in the form the engine reads in place, for SeqHistory to keep: 8-bit
+    (PIL) -> uint8 straight RGBA (4 bytes a pixel); float (EXR, straight 0..255) -> premultiplied
+    half float 0..1 (8 bytes a pixel, half a float32 copy; HDR kept, ~1e-4 of the value off,
+    far below what 8 or 10 bits can show). Converted through the engine's own premultiply, so
+    it is the float path's value, rounded to half once."""
+    if isinstance(img, np.ndarray):
+        if img.dtype == np.float32 and img.ndim == 3 and img.shape[2] == 4:
+            return _canvas(engine().lib, img, (img.shape[1], img.shape[0]), (0, 0), np.float16)
+        return img
+    return _straight(img, False)
+
+
+def _earlier(lib, h, size, at) -> np.ndarray:
+    """An earlier frame for the engine. 8-bit ones (PIL images, or the uint8 arrays SeqHistory
+    keeps for the native engine) stay 8-bit straight alpha, and half-float ones (SeqHistory's
+    EXR frames, premultiplied) stay half: the engine reads both in place, no float copy, no
+    conversion. Other float frames become a premultiplied float canvas. Placed at `at` on a
+    canvas of `size` when there is padding."""
+    if isinstance(h, np.ndarray) and h.dtype == np.float16:
+        if (h.shape[1], h.shape[0]) == tuple(size) and h.flags.c_contiguous:
+            return h
+        out = np.zeros((size[1], size[0], 4), np.float16)
+        out[at[1]:at[1] + h.shape[0], at[0]:at[0] + h.shape[1]] = h
+        return out
+    if isinstance(h, np.ndarray) and h.dtype != np.uint8:
+        return _canvas(lib, h, size, at)
+    a = h if isinstance(h, np.ndarray) else _straight(h, False)
+    if (a.shape[1], a.shape[0]) == tuple(size) and a.flags.c_contiguous:
+        return a                                         # no padding: the array itself
+    out = np.zeros((size[1], size[0], 4), np.uint8)
+    out[at[1]:at[1] + a.shape[0], at[0]:at[0] + a.shape[1]] = a
     return out
 
 
@@ -325,6 +473,46 @@ def _from_canvas(lib, p: np.ndarray, box, as_float: bool) -> np.ndarray:
     if r != 0:
         raise ValueError("bad output box")
     return out
+
+
+def _file_key(path, size, io, canvas) -> int:
+    """A 64-bit name for a frame as the engine sees it: the file (path, modification time and
+    size, so an edited file is a new frame), how it was read (io, preview size) and the canvas
+    it sits on. 0 = can't tell (no such file): the engine then goes by the frame's content."""
+    import hashlib
+    import json
+    try:
+        st = os.stat(path)
+    except (OSError, TypeError, ValueError):
+        return 0
+    ident = (os.path.realpath(str(path)), st.st_mtime_ns, st.st_size, repr(size),
+             json.dumps(io, sort_keys=True, default=str), tuple(canvas))
+    v = int.from_bytes(hashlib.blake2b(repr(ident).encode(), digest_size=8).digest(), "little")
+    return v or 1
+
+
+def _frame_keys(history, history_key, canvas) -> list[int] | None:
+    """Keys for this frame (0) and the earlier ones (1..24), from a SeqHistory-like history
+    (its key(k) and io) and glitch()'s history_key; None when there is nothing to name them by."""
+    keyf = getattr(history, "key", None)
+    if keyf is None or history_key is None:
+        return None
+    io = getattr(history, "io", None)
+    keys = [_file_key(history_key[0], history_key[1] if len(history_key) > 1 else None, io, canvas)]
+    for k in range(1, MAX_BACK + 1):
+        hk = keyf(k)
+        keys.append(_file_key(hk[0], hk[1], io, canvas) if hk else 0)
+    return keys
+
+
+def _history_len(history) -> int:
+    """How many earlier frames exist (the engine then asks only for those)."""
+    if history is None:
+        return 0
+    n = len(getattr(history, "paths", None) or []) if hasattr(history, "paths") else None
+    if n is None and isinstance(history, (list, tuple)):
+        n = len(history)
+    return MAX_BACK if n is None else min(MAX_BACK, n)
 
 
 def _history_frame(history, k):
@@ -340,7 +528,8 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
            quality=None, bbox=None, shift=(0.0, 0.0), frame=None, trim: bool = False, yaw=None, lock: float = 1.0,
            cam_dist: float = 3.0, depth: float = 0.35, pitch=None, roll=None, tilt: float = 0.25, gains=None,
            boost: float = 0.0, history=None, history_key=None, reveal=None, landmarks=None, only=(), protect=(),
-           targets=None, feather: float = 1.0, plate=None, spill: float = 0.05, matte: bool = False):
+           targets=None, feather: float = 1.0, plate=None, spill: float = 0.05, grow=0.0, lowres: float = 0.0,
+           drops: float = 0.0, scales=None, matte: bool = False):
     """glitch.glitch() rendered by the native engine: same arguments, same frame types in and out
     (PIL image -> PIL image, float32 0..255 straight array -> float32 array), same layout box,
     3D angles, reveals, body parts and plate. The look is the engine's (its own random events,
@@ -353,8 +542,8 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
     if seed is None:
         seed = int(np.random.SeedSequence().entropy % 2**31)
     if frame is None:
-        frame = int(round(t * fps))
-    g = {fx: float(v) for fx, v in (gains or {}).items()}
+        frame = int(math.floor(t * fps + 1e-6))        # as glitch.glitch()
+    g = {**DEFAULT_GAINS, **{fx: float(v) for fx, v in (gains or {}).items()}}
     for fx in skip:
         g[fx] = 0.0
     W, H = (img.shape[1], img.shape[0]) if is_float else img.size
@@ -364,7 +553,8 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
         if (pw, ph) != (W, H):
             raise ValueError(f"plate is {pw}x{ph}, frame is {W}x{H}: sizes must match")
         pl = _canvas(lib, plate, (W, H), (0, 0))
-    py, px = (0, 0) if pl is not None else (int(H * pad), int(W * pad))
+    padx, pady = _xy(pad)
+    py, px = (0, 0) if pl is not None else (int(H * pady), int(W * padx))
     Wp, Hp = W + 2 * px, H + 2 * py
     cur = _canvas(lib, img, (Wp, Hp), (px, py))
     lay = None
@@ -382,21 +572,36 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
                    pitch=float(pitch or 0.0), roll=float(roll or 0.0), lock=lock, cam_dist=cam_dist or 3.0,
                    depth=depth, tilt=tilt, only=only or (), protect=protect or (),
                    targets={fx: v for fx, v in (targets or {}).items()}, feather=feather, spill=spill,
-                   layout=lay, reveal=reveal if reveal is not None else ("visible",), landmarks=lm)
+                   layout=lay, box_grow=grow, lowres=lowres, drops=drops, scales=scales,
+                   reveal=reveal if reveal is not None else ("visible",), landmarks=lm)
     if history is not None and getattr(history, "plates", None):
         # glitch.py's comp mode hands earlier frames already on their plates; the engine runs
         # the time effects on the subject alone and composites afterwards, so it wants them bare.
         import copy
         history = copy.copy(history)
         history.plates = None
+    if history is not None:
+        # frames named by their file: the engine caches the mosh's motion by these names, so it
+        # asks for the frames in between only while it hasn't seen them (a render worker goes
+        # through the shot in order)
+        keys = _frame_keys(history, history_key, (Wp, Hp, px, py))
+        if keys is not None and is_float:
+            # EXR: this frame goes to the engine exactly (float32), the same file as an earlier
+            # frame later as half float. Under one name the cache would then mix the two, and a
+            # frame's motion would depend on what the cache held. This frame stays unnamed.
+            keys[0] = 0
+        if keys is not None:
+            kk = (C.c_uint64 * (MAX_BACK + 1))(*keys)
+            p._keys = kk
+            p.frame_keys = kk
     back = {}
-    for k in eng.needed(p, int(frame), Wp, Hp, MAX_BACK):
+    for k in eng.needed(p, int(frame), Wp, Hp, _history_len(history)):
         h = _history_frame(history, k)
         if h is None:
             continue
         hw, hh = (h.shape[1], h.shape[0]) if isinstance(h, np.ndarray) else h.size
         if (hw, hh) == (W, H):
-            back[k] = _canvas(lib, h, (Wp, Hp), (px, py))
+            back[k] = _earlier(lib, h, (Wp, Hp), (px, py))
     res = eng.render_premul(cur, back, int(frame), p, pl, matte=matte)
     out, m = res[0], (res[2] if matte else None)
     box = (0, 0, Wp, Hp)
@@ -405,7 +610,32 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
         if ys.size:
             box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
             m = None if m is None else m[box[1]:box[3], box[0]:box[2]]
+    if is_float and hasattr(lib, "gc_unpremultiply_keep"):
+        # float frames (EXR): where the engine left a pixel as it was, hand back the input's own
+        # value; the straight -> premultiplied -> straight round trip is off by ~1e-5, and
+        # glitch.py's EXR writer copies untouched pixels from the file only when they compare
+        # equal (8-bit frames round back exactly anyway). One pass on the engine's threads.
+        x0, y0, x1, y1 = box
+        a = np.empty((y1 - y0, x1 - x0, 4), np.float32)
+        src = _straight(img, True)
+        if lib.gc_unpremultiply_keep(C.byref(_image(out)), C.byref(_image(cur)), x0, y0, x1 - x0, y1 - y0,
+                                     a.ctypes.data, 4 * (x1 - x0), src.ctypes.data, W, H, 4 * W, px, py) != 0:
+            raise ValueError("bad output box")
+        return (a, m) if matte else a
     a = _from_canvas(lib, out, box, is_float)
-    if not is_float:
+    if is_float:
+        # (a library before 2.3.2: the same in numpy)
+        x0, y0, x1, y1 = box
+        ys, xs = np.nonzero(np.all(out[y0:y1, x0:x1] == cur[y0:y1, x0:x1], axis=2))
+        if ys.size:
+            # only the untouched pixels, gathered (no full-size copies of a 4K float frame)
+            iy, ix = ys + (y0 - py), xs + (x0 - px)              # in the input's coordinates
+            inside = (iy >= 0) & (iy < H) & (ix >= 0) & (ix < W)  # padding stays as rendered (0)
+            ys, xs, iy, ix = ys[inside], xs[inside], iy[inside], ix[inside]
+            v = np.asarray(img, np.float32)[iy, ix]
+            v[v[:, 3] <= 0] = 0
+            v[:, 3] = np.clip(v[:, 3], 0, 255)
+            a[ys, xs] = v
+    else:
         a = Image.fromarray(a, "RGBA")
     return (a, m) if matte else a

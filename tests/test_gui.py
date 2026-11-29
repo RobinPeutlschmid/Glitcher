@@ -152,7 +152,7 @@ def test_open_resolve_job(app, frames, tmp_path):
     pump(app.root, 0.5)
     v = app.vars
     assert v["seed"].get() == 99 and v["intensity"].get() == pytest.approx(0.66)
-    assert v["pad"].get() == 0 and v["glitch_pass"].get() and v["format"].get() == "exr"
+    assert v["pad_x"].get() == 0 and v["pad_y"].get() == 0 and v["glitch_pass"].get() and v["format"].get() == "exr"
     assert v["exr_space"].get() == "display" and Path(v["output"].get()) == jd / "out" / "v001"
     assert "DaVinci Resolve" in app.root.title()
     saved = json.loads((jd / "preset.json").read_text())

@@ -25,7 +25,17 @@ the subject's motion or to a soundtrack.
   vanish, a follow box, motion-reactive timing and a glitch matte output.
 - **13 effects**, each with its own strength: `jpeg`, `blocks`, `slices`, `wave`, `sort`,
   `smear`, `split`, `tint`, `scanlines`, `noise`, plus the time effects `echo` (ghost trails),
-  `stutter` (frame hold) and `mosh` (datamosh motion bleed).
+  `stutter` (frame hold) and `mosh` (datamosh motion bleed). The wave warp is off unless you
+  tick it (or `--gain wave=1`). Each also has a **size** (the × box next to it, `--scale
+  blocks=2,scanlines=3`): bigger blocks, tears, wave bands, sorted columns, smears, RGB offset,
+  scanline spacing, JPEG macroblocks (8 × n px), grain (n px), echo and freeze areas.
+- **Low resolution.** Draw the person as if they were only so many pixels tall (*Low res*,
+  `--lowres 64`), steadily, and/or in short **resolution drops** (`--drops 1`) that snap to a
+  much coarser grid and back. The glitch effects still draw sharp on top; parts kept clean stay
+  sharp. The size is relative to the layout box, so the preview and the 4K render match.
+- **Layout and canvas per axis.** *Box grow X / Y* (`--grow 0.3,0`) spreads the glitch further
+  from the body sideways and up / down separately; *Canvas padding X / Y* (`--pad 0.2,0.05`)
+  gives it room past the frame edge.
 - **Frame-exact and deterministic.** Rendering frames 40–60 alone gives exactly the same pixels
   as a full render, time effects included, so you can fix one section without re-rendering
   the whole shot.
@@ -111,14 +121,16 @@ once with [Rust](https://rustup.rs) installed:
 
 ```bash
 cd engine && cargo build --release && cd ..
-python glitch_gui.py --engine-check   # "native (glitch_core 2.0.0)" = the app renders with it
+python glitch_gui.py --engine-check   # "native (glitch_core 2.3.2)" = the app renders with it
 ```
 
 Without it everything still works on the Python renderer above, ~2-3x slower. The two
 renderers make the same kind of glitch from the same settings, but not the same pixels (each
 draws its own random events), so a shot started on one should be finished on the same one.
 `GLITCHER_ENGINE=python` forces the Python renderer, `GLITCHER_ENGINE=native` refuses to run
-without the engine; the command line prints which one it used (`render code: ...`).
+without the engine; the command line prints which one it used (`render code: ...`). EXR frames
+are converted to and from the working format by the engine library whenever it is there,
+whichever renderer draws them (`GLITCHER_EXR_IO=numpy` does it in NumPy, ~10x slower).
 
 The rest is optional, and the app says what's missing when you use a feature that needs it:
 
@@ -270,13 +282,13 @@ a dependency did. Update them deliberately and let CI confirm.
 3. Tag the release and push the tag:
 
    ```bash
-   git tag v2.0.0
-   git push origin v2.0.0
+   git tag v2.3.2
+   git push origin v2.3.2
    ```
 
    `engine/Cargo.toml` and `resolve/Glitcher.py` carry the same version; the tests check both.
 
-CI then publishes the **Glitcher 2.0.0** release on the [Releases page](https://github.com/RobinPeutlschmid/Glitcher/releases) with the app zips, the Fusion zips, `SHA256SUMS.txt`, and
+CI then publishes the **Glitcher 2.3.2** release on the [Releases page](https://github.com/RobinPeutlschmid/Glitcher/releases) with the app zips, the Fusion zips, `SHA256SUMS.txt`, and
 that CHANGELOG entry as the release notes. A tag that doesn't match `__version__` fails in
 seconds, before anything is built.
 

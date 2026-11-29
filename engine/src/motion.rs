@@ -3,7 +3,7 @@
 //! image, with a small bias toward no motion.
 
 use crate::detmath::hash;
-use crate::image::View;
+use crate::image::Src;
 use rayon::prelude::*;
 use std::sync::{Arc, Mutex};
 
@@ -17,14 +17,15 @@ pub struct Feat {
     pub v: Vec<f32>,
 }
 
-pub fn feature(img: &View, s: usize) -> Feat {
-    let (w, h) = (img.w / s, img.h / s);
+pub fn feature(img: &Src, s: usize) -> Feat {
+    let (w, h) = (img.w() / s, img.h() / s);
     let mut v = vec![0f32; w * h];
     let inv = 1.0 / (s * s) as f32;
     v.par_chunks_mut(w.max(1)).enumerate().for_each(|(fy, row)| {
         let mut acc = vec![[0f32; 4]; w];
+        let mut buf = Vec::new();
         for yy in 0..s {
-            let r = img.row(fy * s + yy);
+            let r = img.row(fy * s + yy, &mut buf);
             for (fx, a) in acc.iter_mut().enumerate() {
                 for xx in 0..s {
                     let i = 4 * (fx * s + xx);
@@ -122,19 +123,20 @@ pub fn block_motion(fp: &Feat, fnx: &Feat, s: usize) -> Motion {
 
 /// A cheap fingerprint of a frame's content (a grid of 64 x 64 sampled pixels plus its size):
 /// names a frame for the caches without trusting the host's memory addresses, which get reused.
-pub fn fingerprint(img: &View) -> u64 {
+pub fn fingerprint(img: &Src) -> u64 {
     let n = 64usize;
+    let (iw, ih) = (img.w(), img.h());
     let mut key = Vec::with_capacity(n * n + 2);
-    key.push(img.w as u64);
-    key.push(img.h as u64);
+    key.push(iw as u64);
+    key.push(ih as u64);
     for i in 0..n {
-        let y = (i * img.h) / n;
-        let r = img.row(y);
+        let y = (i * ih) / n;
         let mut acc = 0u64;
         for j in 0..n {
-            let x = (j * img.w) / n;
-            for c in 0..4 {
-                acc = acc.rotate_left(7) ^ r[4 * x + c].to_bits() as u64;
+            let x = (j * iw) / n;
+            let p = img.px(x as i64, y as i64);
+            for v in p {
+                acc = acc.rotate_left(7) ^ v.to_bits() as u64;
             }
         }
         key.push(acc);
@@ -167,24 +169,59 @@ fn lru_put<K, V>(v: &mut Vec<(K, V)>, k: K, val: V, max: usize) {
     }
 }
 
-/// Motion from `prev` (one frame older) to `nxt`, cached by both frames' content.
-pub fn motion_cached(cache: &Mutex<Caches>, prev: &View, nxt: &View, s: usize) -> Arc<Motion> {
-    let (kp, kn) = (fingerprint(prev), fingerprint(nxt));
-    if let Some(m) = lru_get(&mut cache.lock().unwrap().motion, &(kp, kn, s)) {
-        return m;
+fn locked(cache: &Mutex<Caches>) -> std::sync::MutexGuard<'_, Caches> {
+    cache.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A frame's name in the caches: the host's key for it (ABI 11: the app knows which file, size
+/// and canvas a frame is), else a fingerprint of its content (the Fusion node: its frames can
+/// change under the same number). A host key means the frame itself is only needed if what is
+/// cached about it isn't enough. 0 = no key.
+pub fn frame_id(host_key: u64, img: Option<&Src>) -> Option<u64> {
+    if host_key != 0 {
+        return Some(hash(&[0x484F_5354, host_key]));          // apart from content fingerprints
     }
-    let feat = |img: &View, k: u64| {
-        if let Some(f) = lru_get(&mut cache.lock().unwrap().feats, &(k, s)) {
-            return f;
-        }
-        let f = Arc::new(feature(img, s));
-        lru_put(&mut cache.lock().unwrap().feats, (k, s), f.clone(), FEATS_MAX);
-        f
-    };
-    let (fp, fnx) = (feat(prev, kp), feat(nxt, kn));
+    img.map(fingerprint)
+}
+
+/// Whether the motion `prev` -> `nxt` (by id) can be had without the frames.
+pub fn motion_known(cache: &Mutex<Caches>, kp: u64, kn: u64, s: usize) -> bool {
+    let c = locked(cache);
+    c.motion.iter().any(|(k, _)| *k == (kp, kn, s))
+}
+
+/// Whether the matching image of frame `k` (by id) is cached.
+pub fn feature_known(cache: &Mutex<Caches>, k: u64, s: usize) -> bool {
+    locked(cache).feats.iter().any(|(kk, _)| *kk == (k, s))
+}
+
+/// The matching image of a frame: cached, or computed from `img` (None if neither).
+pub fn feature_cached(cache: &Mutex<Caches>, k: u64, img: Option<&Src>, s: usize) -> Option<Arc<Feat>> {
+    if let Some(f) = lru_get(&mut locked(cache).feats, &(k, s)) {
+        return Some(f);
+    }
+    let f = Arc::new(feature(img?, s));
+    lru_put(&mut locked(cache).feats, (k, s), f.clone(), FEATS_MAX);
+    Some(f)
+}
+
+/// Motion from `prev` (one frame older, id `kp`) to `nxt` (id `kn`): cached, or computed from
+/// the cached / given matching images. None if a frame it needs is neither cached nor given.
+pub fn motion_by_id(cache: &Mutex<Caches>, kp: u64, prev: Option<&Src>, kn: u64, nxt: Option<&Src>, s: usize)
+                    -> Option<Arc<Motion>> {
+    if let Some(m) = lru_get(&mut locked(cache).motion, &(kp, kn, s)) {
+        return Some(m);
+    }
+    let (fp, fnx) = (feature_cached(cache, kp, prev, s)?, feature_cached(cache, kn, nxt, s)?);
     let m = Arc::new(block_motion(&fp, &fnx, s));
-    lru_put(&mut cache.lock().unwrap().motion, (kp, kn, s), m.clone(), MOTION_MAX);
-    m
+    lru_put(&mut locked(cache).motion, (kp, kn, s), m.clone(), MOTION_MAX);
+    Some(m)
+}
+
+/// Motion from `prev` (one frame older) to `nxt`, cached by both frames' content.
+pub fn motion_cached(cache: &Mutex<Caches>, prev: &Src, nxt: &Src, s: usize) -> Arc<Motion> {
+    let (kp, kn) = (fingerprint(prev), fingerprint(nxt));
+    motion_by_id(cache, kp, Some(prev), kn, Some(nxt), s).expect("both frames given")
 }
 
 #[cfg(test)]
@@ -211,7 +248,7 @@ mod tests {
         let s = 2;
         let mut prev = square(256, 128, 80, 40, 48);
         let mut nxt = square(256, 128, 80 + 2 * s, 40, 48);
-        let m = block_motion(&feature(&prev.view(), s), &feature(&nxt.view(), s), s);
+        let m = block_motion(&feature(&Src::F32(prev.view()), s), &feature(&Src::F32(nxt.view()), s), s);
         let k = (40 / s / MB + 1) * m.bx + (90 / s / MB + 1);      // a block inside the square
         assert_eq!((m.vy[k], m.vx[k]), (0, -(2 * s as i32)));
         // empty areas stay (0, 0)
@@ -223,9 +260,9 @@ mod tests {
     fn fingerprint_tracks_content_not_address() {
         let mut a = square(200, 100, 20, 20, 30);
         let mut b = a.clone();
-        assert_eq!(fingerprint(&a.view()), fingerprint(&b.view()));
+        assert_eq!(fingerprint(&Src::F32(a.view())), fingerprint(&Src::F32(b.view())));
         let (y, x) = ((13 * 100) / 64, (10 * 200) / 64);           // a pixel on the sampling grid
         b.data[4 * (y * 200 + x)] = 0.9;
-        assert_ne!(fingerprint(&a.view()), fingerprint(&b.view()));
+        assert_ne!(fingerprint(&Src::F32(a.view())), fingerprint(&Src::F32(b.view())));
     }
 }

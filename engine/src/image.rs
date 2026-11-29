@@ -3,6 +3,8 @@
 //! bottom-up (Fusion does): then the view starts at the top row and steps back through memory
 //! (a negative stride). `Frame` owns its pixels.
 
+use crate::pixfmt::{f16_to_f32, halves_to_f32};
+
 /// A window onto host memory: `ptr` is the top row, `stride` the distance between rows in
 /// floats (negative when rows are stored bottom-up).
 #[derive(Clone, Copy, Debug)]
@@ -105,6 +107,16 @@ impl Frame {
         let mut f = Frame::new(v.w, v.h);
         for y in 0..v.h {
             f.data[4 * v.w * y..4 * v.w * (y + 1)].copy_from_slice(v.row(y));
+        }
+        f
+    }
+
+    /// A copy of any frame source, as premultiplied float.
+    pub fn from_src(s: &Src) -> Frame {
+        let mut f = Frame::new(s.w(), s.h());
+        let mut buf = Vec::new();
+        for y in 0..s.h() {
+            f.data[4 * s.w() * y..4 * s.w() * (y + 1)].copy_from_slice(s.row(y, &mut buf));
         }
         f
     }
@@ -286,5 +298,121 @@ mod tests {
         assert_eq!(alpha_box(&f.view(), 0.03), Some((2, 3, 7, 6)));
         assert_eq!(alpha_box(&Frame::new(4, 4).view(), 0.0), None);
         assert_eq!(over([0.5, 0.0, 0.0, 0.5], [0.0, 1.0, 0.0, 1.0]), [0.5, 0.5, 0.0, 1.0]);
+    }
+}
+
+/// A read-only earlier frame, in the form the host keeps it: premultiplied float (a `View`),
+/// 8-bit straight alpha (the app's decoded PNGs), or premultiplied half float (the app's EXR
+/// frames, Resolve's playback frames), turned into premultiplied float one pixel at a time as
+/// it is read - with exactly the arithmetic converting the whole frame would use, so the
+/// effects see the same values. The time effects only read a few bands of each earlier frame,
+/// so nobody needs to convert (and hold) whole float copies: an 8-bit frame is a quarter of the
+/// memory, a half-float one half, and neither costs anything up front.
+#[derive(Clone, Copy, Debug)]
+pub enum Src {
+    F32(View),
+    U8 { ptr: *const u8, w: usize, h: usize, stride: isize },
+    F16 { ptr: *const u16, w: usize, h: usize, stride: isize },
+}
+
+// SAFETY: as View: a pointer and a shape, only read, kept alive by the host during a call
+unsafe impl Send for Src {}
+unsafe impl Sync for Src {}
+
+impl From<View> for Src {
+    fn from(v: View) -> Src {
+        Src::F32(v)
+    }
+}
+
+/// 8-bit straight RGBA -> premultiplied float, as gc_premultiply.
+#[inline]
+pub fn premul_u8(p: &[u8]) -> [f32; 4] {
+    let a = p[3] as f32 / 255.0;
+    [p[0] as f32 / 255.0 * a, p[1] as f32 / 255.0 * a, p[2] as f32 / 255.0 * a, a]
+}
+
+impl Src {
+    /// # Safety
+    /// `ptr` must address `h` rows of `4 * w` bytes, `stride` bytes apart, readable for as long
+    /// as the source is used.
+    pub unsafe fn from_u8(ptr: *const u8, w: usize, h: usize, stride: isize) -> Option<Src> {
+        if ptr.is_null() || w == 0 || h == 0 || stride.unsigned_abs() < 4 * w {
+            return None;
+        }
+        Some(Src::U8 { ptr, w, h, stride })
+    }
+
+    /// # Safety
+    /// `ptr` must address `h` rows of `4 * w` half floats, `stride` half floats apart, readable
+    /// for as long as the source is used.
+    pub unsafe fn from_f16(ptr: *const u16, w: usize, h: usize, stride: isize) -> Option<Src> {
+        if ptr.is_null() || w == 0 || h == 0 || stride.unsigned_abs() < 4 * w {
+            return None;
+        }
+        Some(Src::F16 { ptr, w, h, stride })
+    }
+
+    pub fn w(&self) -> usize {
+        match self {
+            Src::F32(v) => v.w,
+            Src::U8 { w, .. } | Src::F16 { w, .. } => *w,
+        }
+    }
+
+    pub fn h(&self) -> usize {
+        match self {
+            Src::F32(v) => v.h,
+            Src::U8 { h, .. } | Src::F16 { h, .. } => *h,
+        }
+    }
+
+    pub fn same_shape(&self, o: &View) -> bool {
+        self.w() == o.w && self.h() == o.h
+    }
+
+    /// Pixel (x, y), premultiplied float, or transparent black outside the image.
+    #[inline]
+    pub fn px(&self, x: i64, y: i64) -> [f32; 4] {
+        match self {
+            Src::F32(v) => v.px(x, y),
+            Src::U8 { ptr, w, h, stride } => {
+                if x < 0 || y < 0 || x >= *w as i64 || y >= *h as i64 {
+                    return [0.0; 4];
+                }
+                // SAFETY: in bounds (from_u8's contract)
+                let p = unsafe { std::slice::from_raw_parts(ptr.offset(y as isize * stride).add(4 * x as usize), 4) };
+                premul_u8(p)
+            }
+            Src::F16 { ptr, w, h, stride } => {
+                if x < 0 || y < 0 || x >= *w as i64 || y >= *h as i64 {
+                    return [0.0; 4];
+                }
+                // SAFETY: in bounds (from_f16's contract)
+                let p = unsafe { std::slice::from_raw_parts(ptr.offset(y as isize * stride).add(4 * x as usize), 4) };
+                [f16_to_f32(p[0]), f16_to_f32(p[1]), f16_to_f32(p[2]), f16_to_f32(p[3])]
+            }
+        }
+    }
+
+    /// Row y as premultiplied floats: the view's own row, or converted into `buf`.
+    pub fn row<'a>(&'a self, y: usize, buf: &'a mut Vec<f32>) -> &'a [f32] {
+        match self {
+            Src::F32(v) => v.row(y),
+            Src::U8 { ptr, w, stride, .. } => {
+                // SAFETY: from_u8's contract
+                let r = unsafe { std::slice::from_raw_parts(ptr.offset(y as isize * stride), 4 * w) };
+                buf.clear();
+                buf.extend(r.chunks_exact(4).flat_map(premul_u8));
+                buf
+            }
+            Src::F16 { ptr, w, stride, .. } => {
+                // SAFETY: from_f16's contract
+                let r = unsafe { std::slice::from_raw_parts(ptr.offset(y as isize * stride), 4 * w) };
+                buf.resize(4 * w, 0.0);
+                halves_to_f32(r, buf);
+                buf
+            }
+        }
     }
 }

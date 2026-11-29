@@ -1,7 +1,7 @@
 //! The frame effects, one by one and together, on a synthetic subject.
 
 use glitch_core::engine::Engine;
-use glitch_core::image::{Frame, boxes};
+use glitch_core::image::{Frame, View, boxes};
 use glitch_core::sched::{Ctx, EFFECTS, Params};
 
 const W: usize = 320;
@@ -33,7 +33,7 @@ fn only(fx: usize, seed: u32) -> Params {
 
 fn render(e: &Engine, p: &Params, i: usize, src: &mut Frame) -> Frame {
     let mut out = Frame::new(W, H);
-    e.render(p, i as i64, src.view(), &[], out.view());
+    e.render::<View>(p, i as i64, src.view(), &[], out.view());
     out
 }
 
@@ -144,7 +144,7 @@ fn edge_cases_dont_break() {
         f.data.iter_mut().enumerate().for_each(|(k, v)| *v = if k % 4 == 3 { 1.0 } else { 0.5 });
         let mut out = Frame::new(w, h);
         for i in 0..20 {
-            e.render(&p, i, f.view(), &[], out.view());
+            e.render::<View>(&p, i, f.view(), &[], out.view());
         }
     }
     // HDR values outside the glitched areas survive (no clamp to 1)
@@ -158,4 +158,91 @@ fn edge_cases_dont_break() {
     calm.gains = [0.0; 13];
     let out = render(&e, &calm, 5, &mut hdr);
     assert!(out.data.chunks(4).any(|v| v[0] == 3.0));
+}
+
+/// Changed pixels of `fx` alone over a few frames and seeds, at size `sc`.
+fn changed_px(e: &Engine, fx: usize, sc: f64) -> usize {
+    let mut n = 0;
+    for seed in 1..6u32 {
+        let mut p = only(fx, seed);
+        p.scales[fx] = sc;
+        let p = p.sane();
+        for i in (0..90).step_by(6) {
+            let mut src = subject(i, false);
+            let out = render(e, &p, i, &mut src);
+            assert_valid(&out, EFFECTS[fx]);
+            n += out.data.chunks(4).zip(src.data.chunks(4)).filter(|(a, b)| a != b).count();
+        }
+    }
+    n
+}
+
+#[test]
+fn size_one_is_the_default_and_bigger_draws_bigger() {
+    use glitch_core::sched::{BLOCKS, SLICES, SMEAR, SORT, WAVE};
+    let e = Engine::new();
+    for (fx, name) in EFFECTS.iter().enumerate().take(10) {
+        // 1 = exactly as without the setting
+        let p = only(fx, 3);
+        let mut q = p.clone();
+        q.scales = [1.0; 13];
+        let mut s1 = subject(9, false);
+        let mut s2 = subject(9, false);
+        assert_eq!(render(&e, &p, 9, &mut s1).data, render(&e, &q, 9, &mut s2).data, "{name}");
+    }
+    for fx in [BLOCKS, SLICES, WAVE, SORT, SMEAR] {
+        let (small, big) = (changed_px(&e, fx, 0.5), changed_px(&e, fx, 2.0));
+        assert!(big as f64 > small as f64 * 1.5, "{}: {small} px at 0.5, {big} px at 2", EFFECTS[fx]);
+    }
+}
+
+#[test]
+fn sized_scanlines_grain_and_jpeg_blocks() {
+    use glitch_core::sched::{JPEG, NOISE, SCANLINES};
+    let e = Engine::new();
+    let opaque = |fx: usize, sc: f64, i: usize| {
+        let mut p = only(fx, 2);
+        p.scales[fx] = sc;
+        let mut src = subject(i, true);
+        (render(&e, &p.sane(), i, &mut src), subject(i, true))
+    };
+    // scanlines at size 6 on a 200 px frame: a period of round(200 / 300 x 6) = 4 rows, the dark
+    // lines 6 thick but capped at period - 1 = 3 (always a gap)
+    let (o, s) = opaque(SCANLINES, 6.0, 0);
+    let dark: Vec<bool> = (0..H).map(|y| o.data[4 * (y * W + 50) + 1] < s.data[4 * (y * W + 50) + 1] * 0.9).collect();
+    let period = ((200.0f64 / 300.0 * 6.0).round() as usize).max(2);
+    for (y, &d) in dark.iter().enumerate() {
+        assert_eq!(d, y % period < 3.min(period - 1), "row {y}");
+    }
+    // grain in 4 x 4 cells
+    let (o, s) = opaque(NOISE, 4.0, 1);
+    let n = |x: usize, y: usize| o.data[4 * (y * W + x) + 1] - s.data[4 * (y * W + x) + 1];
+    let mut same_cell = 0;
+    let mut cross = 0;
+    for y in (0..H - 4).step_by(4) {
+        for x in (0..W - 4).step_by(4) {
+            same_cell += ((n(x, y) - n(x + 3, y + 3)).abs() < 1e-6) as usize;
+            cross += ((n(x, y) - n(x + 4, y)).abs() < 1e-6) as usize;
+        }
+    }
+    assert!(same_cell > cross * 3, "grain cells: {same_cell} same inside vs {cross} across");
+    // JPEG at size 2: changes come in whole 16 x 16 blocks on the 16 px grid
+    let mut seen = false;
+    for i in 0..60 {
+        let (o, s) = opaque(JPEG, 2.0, i);
+        for by in 0..H / 16 {
+            for bx in 0..W / 16 {
+                let ch: Vec<bool> = (0..16 * 16)
+                    .map(|k| {
+                        let (x, y) = (bx * 16 + k % 16, by * 16 + k / 16);
+                        o.data[4 * (y * W + x)..4 * (y * W + x) + 3] != s.data[4 * (y * W + x)..4 * (y * W + x) + 3]
+                    })
+                    .collect();
+                if ch.iter().filter(|&&c| c).count() > 200 {
+                    seen = true;
+                }
+            }
+        }
+    }
+    assert!(seen, "no 16 px JPEG block changed");
 }

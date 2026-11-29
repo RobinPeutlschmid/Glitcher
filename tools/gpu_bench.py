@@ -587,7 +587,7 @@ def bench_kernels(M, repeat: int, cp, numba) -> dict:
         note("mosh_replay", cupy_port_with_transfer=st)
 
     # ---- noise ----------------------------------------------------------------------
-    c = SimpleNamespace(gain=lambda fx: 1.0, p=SimpleNamespace(seed=7, intensity=0.5), fi=11)
+    c = SimpleNamespace(gain=lambda fx: 1.0, p=SimpleNamespace(seed=7, intensity=0.5), fi=11, scale=lambda fx: 1.0)
     st, ref = timed(lambda: glitch.fx_noise(M.cur, c), repeat)
     sigma = 3 + 10 * 0.5
     rng = lambda: np.random.default_rng((7, glitch.FX_ID["noise"], 0, 11))

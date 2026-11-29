@@ -177,7 +177,7 @@ Effects (applied in this order; names usable in --skip)
     jpeg       JPEG-style block corruption: gray fills, colour drift, ringing, repeated blocks
     blocks     rectangles copied elsewhere, channel-swapped / inverted / posterized
     slices     horizontal strips displaced sideways (tearing)
-    wave       scrolling sinusoidal warp of a band
+    wave       scrolling sinusoidal warp of a band (off unless --gain wave=1)
     sort       pixel sorting by luminance along columns (silhouette preserved)
     smear      pixel rows stretched into vertical streaks / drips
     split      RGB channel separation
@@ -190,7 +190,7 @@ from __future__ import annotations
 import argparse
 import copy
 
-__version__ = "2.0.0"
+__version__ = "2.3.2"
 APP_NAME = "Glitcher"
 PROJECT_URL = "https://github.com/RobinPeutlschmid/Glitcher"   # downloads: PROJECT_URL + "/releases/latest"
 import glob as _glob
@@ -203,7 +203,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from collections import OrderedDict  # noqa: F401  (type hints of the per-process caches)
 from dataclasses import dataclass, replace as _dc_replace
@@ -220,6 +220,16 @@ EFFECT_ORDER = ["jpeg", "blocks", "slices", "wave", "sort", "smear",
 TIME_FX = ("echo", "stutter", "mosh")
 MAX_BACK = 24                      # deepest look-back in frames
 FX_ID = {n: i + 1 for i, n in enumerate(EFFECT_ORDER)}
+FX_ID["drops"] = 14                # resolution drops: events of their own, not one of the effects
+# Effects that are off unless asked for (--gain wave=1, or ticked in the editor): the wave
+# warp since 2.1. Everything else starts at strength 1.
+OFF_BY_DEFAULT = ("wave",)
+DEFAULT_GAINS = {fx: 0.0 for fx in OFF_BY_DEFAULT}
+
+
+def default_gain(fx: str) -> float:
+    return DEFAULT_GAINS.get(fx, 1.0)
+
 IMG_EXT = {".png", ".webp", ".tif", ".tiff", ".exr"}
 TAU = 2 * math.pi
 
@@ -234,6 +244,7 @@ _SCHED = {
     "echo":   (1.2, 0.4, 1.4),
     "stutter": (3.0, 0.15, 0.7),
     "mosh":   (0.8, 0.35, 1.0),
+    "drops":  (1.2, 0.08, 0.45),
 }
 # In 3D mode roughly half the planes face away and half of the rest sit behind the body,
 # so more are spawned to keep a similar amount of visible glitch.
@@ -362,15 +373,16 @@ def renderer() -> str:
     return f"native (glitch_core {gn.engine().version})" if gn else "python"
 
 
-# A mosh replays every frame since its event began, so the native engine asks for up to 24
-# earlier frames; loading them is then what takes the time. Its processes keep more decoded
-# frames (it runs few of them): ~24 at 1080p... 18 at 4K.
+# The native engine's processes keep more decoded frames (it runs few of them): ~70 at 1080p,
+# 18 at 4K, enough for an echo's reach of 12 frames, so neighbouring frames are decoded once.
+# Measured at 4K: 300 MB instead makes a render ~15 % slower for 0.24 GB less memory.
 NATIVE_HISTORY_BYTES = 600_000_000
 
 
 def render(img, t: float = 0.0, **kw):
     """glitch() on whichever renderer this process uses (see native())."""
     gn = native()
+    SeqHistory.PREPARE = gn.engine_frame if gn else None
     if gn:
         SeqHistory.BUDGET = max(SeqHistory.BUDGET, NATIVE_HISTORY_BYTES)
         return gn.glitch(img, t, **kw)
@@ -385,7 +397,8 @@ def warm_renderer() -> str:
 
 
 def set_engine_threads(n: int):
-    """Threads for the native engine in this process; only works before its first frame."""
+    """Threads for the native engine in this process (its frames and EXR conversions; OpenEXR
+    takes up to 4 of them); only works before the library's first use."""
     os.environ["RAYON_NUM_THREADS"] = str(max(1, int(n)))
 
 
@@ -403,13 +416,16 @@ class Params:
     tempo: float = 1.0         # >1 = shorter, snappier events
     density: float = 1.0       # multiplier on event counts
     bursts: float = 0.5        # 0 = constant activity, 1 = strong calm/burst cycles
-    pad: float = 0.0
+    pad: tuple = (0.0, 0.0)    # canvas padding per side, (x, y) shares of the frame
     tint: float = 0.0
     skip: tuple = ()
     bleed: int | None = None
     quality: int | None = None
     gains: tuple = ()          # ((effect, strength), ...); 1 = default, 0 = off, up to ~3
     boost: float = 0.0         # 0..1 floor on activity at this moment (hits)
+    res: float = 0.0           # low resolution: the layout box drawn this many px tall, 0 = full
+    drops: float = 0.0         # resolution drops: 0 = none, 1 = base rate, up to 3
+    scales: tuple = ()         # ((effect, size), ...); 1 = default, see Ctx.scale
 
 
 def _ss(x: float, a: float, b: float) -> float:
@@ -524,10 +540,18 @@ class Ctx:
         self.space, self.layer, self.hist = space, layer, hist
         self.act = _activity(p, t)
         self.gains = dict(p.gains)
+        self.scales = dict(p.scales)
         self._raw = {}      # fx -> events before 3D layering; shared by .layered() copies
 
     def gain(self, fx: str) -> float:
+        if fx == "drops":           # more with the moment's boost (hits, fast motion)
+            return self.p.drops * (1.0 + self.p.boost)
         return self.gains.get(fx, 1.0)
+
+    def scale(self, fx: str) -> float:
+        """How big effect fx draws (1 = default): its blocks, strips, bands, streaks, offsets and
+        line spacing are multiplied by it; the JPEG blocks and the grain by its rounded value."""
+        return self.scales.get(fx, 1.0)
 
     def layered(self, layer: str) -> "Ctx":
         c = copy.copy(self)
@@ -563,7 +587,7 @@ class Ctx:
         p = self.p
         rate, lo, hi = _SCHED[fx]
         lo, hi, rate = lo / p.tempo, hi / p.tempo, rate * p.density
-        if self.space is not None and fx not in TIME_FX:
+        if self.space is not None and fx not in TIME_FX and fx != "drops":
             rate *= _PLANE_BOOST
         # strength (gain): more AND bigger. Count changes through nested sets, so dragging a
         # slider adds/removes individual events instead of reshuffling them: below 1 each event
@@ -619,6 +643,73 @@ class Ctx:
 # --------------------------------------------------------------------------- pixel helpers
 def _lum(rgb):
     return rgb[..., 0] * 0.299 + rgb[..., 1] * 0.587 + rgb[..., 2] * 0.114
+
+
+def pad_xy(v) -> tuple[float, float]:
+    """A padding / grow setting as (x, y) shares: a number is both, a pair is (x, y)."""
+    if v is None:
+        return 0.0, 0.0
+    if isinstance(v, (tuple, list, np.ndarray)):
+        x = float(v[0]) if len(v) else 0.0
+        y = float(v[1]) if len(v) > 1 else x
+    else:
+        x = y = float(v)
+    return max(0.0, x), max(0.0, y)
+
+
+def _round(v: float) -> int:
+    """Half away from zero, as the native engine rounds (Python's round() goes to even)."""
+    return int(math.floor(v + 0.5)) if v >= 0 else -int(math.floor(-v + 0.5))
+
+
+def _lowres_block(c, bh: float) -> int:
+    """Low resolution: the block size (px) this frame, from the steady resolution (the layout
+    box drawn p.res px tall) and any resolution drop alive now; 1 = full resolution. In box
+    heights (bh = before Box grow: growing spreads the glitch, it doesn't make the subject
+    blockier), so a half-size preview gets half-size blocks."""
+    bh = max(1, bh)
+    b = bh / c.p.res if c.p.res > 0 else 1.0
+    if c.p.drops > 0:
+        for ev in c.events2d("drops"):
+            # snaps between coarse levels (10..70 px tall) every 2 frames; stronger = coarser
+            lines = (10.0 + 60.0 * c.held(ev, 1, 2)) / min(1.7, max(0.3, ev.g))
+            b = max(b, bh / lines)
+    return max(1, _round(b)) if math.isfinite(b) else 1
+
+
+def _pixelate(a, b: int):
+    """The visible part of `a` (straight RGBA, uint8 or float 0..255) averaged over b x b blocks
+    on a grid from the canvas corner; colours weighted by alpha, as a premultiplied scale-down,
+    so edge blocks fade instead of darkening. Partial blocks at the canvas edge average what
+    exists."""
+    if b < 2:
+        return a
+    ys, xs = np.nonzero(a[..., 3] > 0)
+    if ys.size == 0:
+        return a
+    H, W = a.shape[:2]
+    y0, x0 = ys.min() // b * b, xs.min() // b * b
+    y1, x1 = min(H, -(-(ys.max() + 1) // b) * b), min(W, -(-(xs.max() + 1) // b) * b)
+    reg = a[y0:y1, x0:x1].astype(np.float64)
+    h, w = reg.shape[:2]
+    nh, nw = -(-h // b), -(-w // b)
+    al = reg[..., 3:4] / 255.0
+    full = np.zeros((nh * b, nw * b, 5))
+    full[:h, :w, :3] = reg[..., :3] * al
+    full[:h, :w, 3] = reg[..., 3]
+    full[:h, :w, 4] = 1.0                                   # pixels that exist
+    S = full.reshape(nh, b, nw, b, 5).sum(axis=(1, 3))
+    n = S[..., 4:5]
+    A = S[..., 3:4] / n
+    rgb = np.where(A > 0, S[..., :3] / n / np.maximum(A / 255.0, 1e-12), 0.0)
+    blk = np.concatenate([rgb, A], axis=-1)
+    up = np.repeat(np.repeat(blk, b, axis=0), b, axis=1)[:h, :w]
+    out = a.copy()
+    if a.dtype == np.uint8:
+        out[y0:y1, x0:x1] = np.clip(np.floor(up + 0.5), 0, 255).astype(np.uint8)
+    else:
+        out[y0:y1, x0:x1] = up.astype(a.dtype)
+    return out
 
 
 def _shift(arr, dx: int, dy: int):
@@ -868,16 +959,19 @@ def fx_jpeg(a, c: Ctx):
     if not evs:
         return a
     h, w = a.shape[:2]
-    gh, gw = h // 8, w // 8
+    k = max(1, int(round(c.scale("jpeg"))))             # size: 8 x 8 codec blocks of k x k px samples
+    B = 8 * k
+    gh, gw = h // B, w // B
     vis = a[..., 3] > 0
     if gh < 2 or gw < 2 or not vis.any():
         return a
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
     # JPEG has no alpha: fill transparent area with the mean visible colour (less ringing)
-    base8 = a[:gh * 8, :gw * 8, :3].astype(np.float32)   # same values as a float64 where(), cast once
-    np.copyto(base8, a[..., :3][vis].mean(0).astype(np.float32), where=~vis[:gh * 8, :gw * 8, None])
-    blocks = base8.reshape(gh, 8, gw, 8, 3).transpose(0, 2, 1, 3, 4)       # (gh,gw,8,8,3) view
+    base8 = a[:gh * B, :gw * B, :3].astype(np.float32)   # same values as a float64 where(), cast once
+    np.copyto(base8, a[..., :3][vis].mean(0).astype(np.float32), where=~vis[:gh * B, :gw * B, None])
+    smp = base8 if k == 1 else base8.reshape(gh * 8, k, gw * 8, k, 3).mean(axis=(1, 3), dtype=np.float32)
+    blocks = smp.reshape(gh, 8, gw, 8, 3).transpose(0, 2, 1, 3, 4)          # (gh,gw,8,8,3) view
     Q = _qtabs(c.p.quality if c.p.quality else int(75 - 55 * c.p.intensity))
     dil = None                                           # the spill area, only if a run needs it
     out = a.copy()
@@ -885,14 +979,14 @@ def fx_jpeg(a, c: Ctx):
         e = _env(ev.u) * ev.g
         P, pl = ev.P, ev.pl
         if pl is None:
-            i0 = (int(np.clip((y0 + P[1] * bh) // 8, 0, gh - 1)) * gw
-                  + int(np.clip((x0 + P[0] * bw) // 8, 0, gw - 1)))
-            rows = 1 + P[2] * 0.15 * bh / 8
+            i0 = (int(np.clip((y0 + P[1] * bh) // B, 0, gh - 1)) * gw
+                  + int(np.clip((x0 + P[0] * bw) // B, 0, gw - 1)))
+            rows = 1 + P[2] * 0.15 * bh / B
             xwin = None
         else:                                           # run limited to the plane's footprint
-            xwin = (int(max(0.0, pl.sx - pl.xr) // 8), int((pl.sx + pl.xr) // 8))
-            i0 = int(np.clip(pl.sy // 8, 0, gh - 1)) * gw + int(np.clip(xwin[0], 0, gw - 1))
-            rows = 1 + P[2] * 0.15 * bh / 8 * pl.s * pl.vy
+            xwin = (int(max(0.0, pl.sx - pl.xr) // B), int((pl.sx + pl.xr) // B))
+            i0 = int(np.clip(pl.sy // B, 0, gh - 1)) * gw + int(np.clip(xwin[0], 0, gw - 1))
+            rows = 1 + P[2] * 0.15 * bh / B * pl.s * pl.vy
         i1 = min(i0 + int(rows * gw * e), gh * gw)       # run grows/shrinks with e
         if i1 <= i0:
             continue
@@ -930,8 +1024,10 @@ def fx_jpeg(a, c: Ctx):
         mb = np.zeros((nr, gw), bool)
         mb[by - r0, bx] = True
         reg = cb.transpose(0, 2, 1, 3, 4).reshape(nr * 8, gw * 8, 3)
-        mp = np.repeat(np.repeat(mb, 8, 0), 8, 1)
-        ys, xs = slice(r0 * 8, (r1 + 1) * 8), slice(0, gw * 8)
+        if k > 1:                                        # each sample back to its k x k pixels
+            reg = np.repeat(np.repeat(reg, k, 0), k, 1)
+        mp = np.repeat(np.repeat(mb, B, 0), B, 1)
+        ys, xs = slice(r0 * B, (r1 + 1) * B), slice(0, gw * B)
         sub = out[ys, xs]                                # view
         inside = mp & vis[ys, xs]
         sub[..., :3][inside] = np.rint(reg[inside]) if a.dtype == np.uint8 else reg[inside]
@@ -954,6 +1050,7 @@ def fx_blocks(a, c: Ctx):
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
     amp = 0.4 + 0.6 * c.p.intensity
+    sc = c.scale("blocks")
     out = a.copy()
     for ev in evs:
         if ev.g < 0.3:
@@ -961,14 +1058,14 @@ def fx_blocks(a, c: Ctx):
         P, pl = ev.P, ev.pl
         j = 0.6 + 0.4 * c.held(ev, 0)
         if pl is None:
-            bwid = min(w, max(2, int(bw * (0.04 + 0.20 * P[2]))))
-            bhei = min(h, max(2, int(bh * (0.01 + 0.07 * P[3]))))
+            bwid = min(w, max(2, int(bw * (0.04 + 0.20 * P[2]) * sc)))
+            bhei = min(h, max(2, int(bh * (0.01 + 0.07 * P[3]) * sc)))
             sx = int(np.clip(x0 + P[0] * max(1, bw - bwid), 0, w - bwid))
             sy = int(np.clip(y0 + P[1] * max(1, bh - bhei), 0, h - bhei))
             dx = int(np.clip(sx + (P[4] - .5) * 5 * bwid * amp * j, 0, w - bwid))
             dy = int(np.clip(sy + (P[5] - .5) * 5 * bhei * amp * j, 0, h - bhei))
         else:
-            wl, hl = bw * (0.04 + 0.20 * P[2]), bh * (0.01 + 0.07 * P[3])   # size on the plane
+            wl, hl = bw * (0.04 + 0.20 * P[2]) * sc, bh * (0.01 + 0.07 * P[3]) * sc   # size on the plane
             bwid = min(w, max(2, int(wl * abs(pl.ax) * pl.s)))
             bhei = min(h, max(2, int(hl * pl.s * pl.vy)))
             sx = int(np.clip(pl.sx - bwid / 2, 0, w - bwid))
@@ -1002,6 +1099,7 @@ def fx_slices(a, c: Ctx):
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
     amp = 0.4 + 0.6 * c.p.intensity
+    sc = c.scale("slices")                              # the strips' height
     out = a.copy()
     for ev in evs:
         P, pl = ev.P, ev.pl
@@ -1009,14 +1107,14 @@ def fx_slices(a, c: Ctx):
         u = (sign * bw * (0.02 + 0.14 * P[2]) * amp * _env(ev.u) * ev.g
              * (0.35 + 0.65 * c.held(ev, 0)))
         if pl is None:
-            sh = max(1, int(bh * (0.003 + 0.04 * P[1] ** 2)))
+            sh = max(1, int(bh * (0.003 + 0.04 * P[1] ** 2) * sc))
             y = int(np.clip(y0 + P[0] * max(1, bh - sh), 0, h - 1))
             sh = min(sh, h - y)
             dx = int(u)
             if dx:
                 out[y:y + sh] = _shift(a[y:y + sh], dx, 0)
         else:
-            sh = max(1, int(bh * (0.003 + 0.04 * P[1] ** 2) * pl.s * pl.vy))
+            sh = max(1, int(bh * (0.003 + 0.04 * P[1] ** 2) * sc * pl.s * pl.vy))
             y = int(np.clip(pl.sy - sh / 2, 0, h - 1))
             sh = min(sh, h - y)
             dx = int(pl.s * u * (pl.ax + pl.rho * pl.nx))          # projected 3-D displacement
@@ -1037,15 +1135,16 @@ def fx_wave(a, c: Ctx):
     amp = 0.4 + 0.6 * c.p.intensity
     out = a.copy()
     cols_all = np.arange(w)[None, :]
+    sc = c.scale("wave")                                # the band's height (and so its wavelength)
     for ev in evs:
         P, pl = ev.P, ev.pl
         if pl is None:
-            hb = max(8, int(bh * (0.08 + 0.25 * P[1])))
+            hb = max(8, int(bh * (0.08 + 0.25 * P[1]) * sc))
             y = int(np.clip(y0 + P[0] * max(1, bh - hb), 0, h - 1))
         else:
             if pl.xr < 2:
                 continue
-            hb = max(8, int(bh * (0.08 + 0.25 * P[1]) * pl.s * pl.vy))
+            hb = max(8, int(bh * (0.08 + 0.25 * P[1]) * sc * pl.s * pl.vy))
             y = int(np.clip(pl.sy - hb / 2, 0, h - 1))
         hb = min(hb, h - y)
         if hb < 4:
@@ -1074,18 +1173,19 @@ def fx_sort(a, c: Ctx):
     h, w = a.shape[:2]
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
+    sc = c.scale("sort")                                # the sorted columns' width and length
     out = a.copy()
     for ev in evs:
         P, pl = ev.P, ev.pl
         if pl is None:
-            bwid = max(1, int(bw * (0.01 + 0.07 * P[1])))
+            bwid = min(w, max(1, int(bw * (0.01 + 0.07 * P[1]) * sc)))
             xa = int(np.clip(x0 + P[0] * max(1, bw - bwid), 0, w - bwid))
             ya = int(np.clip(y0 + P[2] * 0.8 * bh, 0, h - 1))
-            L = int(bh * (0.1 + 0.4 * P[3]) * _env(ev.u) * ev.g)       # sorted run grows/retracts
+            L = int(bh * (0.1 + 0.4 * P[3]) * sc * _env(ev.u) * ev.g)       # sorted run grows/retracts
         else:
-            bwid = max(1, int(bw * (0.01 + 0.07 * P[1]) * abs(pl.ax) * pl.s))
+            bwid = min(w, max(1, int(bw * (0.01 + 0.07 * P[1]) * sc * abs(pl.ax) * pl.s)))
             xa = int(np.clip(pl.sx - bwid / 2, 0, w - bwid))
-            L = int(bh * (0.1 + 0.4 * P[3]) * _env(ev.u) * ev.g * pl.s * pl.vy)
+            L = int(bh * (0.1 + 0.4 * P[3]) * sc * _env(ev.u) * ev.g * pl.s * pl.vy)
             ya = int(np.clip(pl.sy - L / 2, 0, h - 1))
         yb = min(h, ya + L)
         if yb - ya < 2:
@@ -1110,17 +1210,18 @@ def fx_smear(a, c: Ctx):
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
     amp = 0.4 + 0.6 * c.p.intensity
+    sc = c.scale("smear")                               # the streaks' width and length
     out = a.copy()
     for ev in evs:
         P, pl = ev.P, ev.pl
         if pl is None:
-            width = max(1, int(bw * (0.002 + 0.012 * P[1] ** 2)))
+            width = min(w, max(1, int(bw * (0.002 + 0.012 * P[1] ** 2) * sc)))
             x = int(np.clip(x0 + P[0] * bw, 0, w - width))
-            L = int(bh * (0.08 + 0.5 * P[5]) * amp * _env(ev.u) * ev.g)
+            L = int(bh * (0.08 + 0.5 * P[5]) * sc * amp * _env(ev.u) * ev.g)
         else:
-            width = max(1, int(bw * (0.002 + 0.012 * P[1] ** 2) * pl.s))
+            width = min(w, max(1, int(bw * (0.002 + 0.012 * P[1] ** 2) * sc * pl.s)))
             x = int(np.clip(pl.sx - width / 2, 0, w - width))
-            L = int(bh * (0.08 + 0.5 * P[5]) * amp * _env(ev.u) * ev.g * pl.s * pl.vy)
+            L = int(bh * (0.08 + 0.5 * P[5]) * sc * amp * _env(ev.u) * ev.g * pl.s * pl.vy)
         if L < 2:
             continue
         up = P[2] < 0.25
@@ -1163,12 +1264,13 @@ def fx_split(a, c: Ctx):
     h, w = a.shape[:2]
     ph = _u(c.p.seed, FX_ID["split"], 0, 0) * TAU
     gate = min(1.0, c.p.intensity * 5) * c.gain("split")
-    amp = w * (0.002 + 0.02 * c.p.intensity) * (0.35 + 0.65 * c.act) * gate   # 0 at intensity 0
+    sc = c.scale("split")                               # how far the channels separate
+    amp = w * (0.002 + 0.02 * c.p.intensity) * (0.35 + 0.65 * c.act) * gate * sc   # 0 at intensity 0
     dxf = amp * (0.7 + 0.3 * math.sin(TAU * 0.7 * c.t + ph))
     pyf = 0.0
     if c.space is not None:            # channels as depth layers: R in front, B behind -> parallax
         sp = c.space
-        K = (c.bbox[2] - c.bbox[0]) * (0.015 + 0.05 * c.p.intensity)
+        K = (c.bbox[2] - c.bbox[0]) * (0.015 + 0.05 * c.p.intensity) * sc
         pxf, pyf = K * sp.right[2] * gate, K * sp.up[2] * gate        # screen image of a depth step
         if sp.roll:
             cr, sr = math.cos(sp.roll), math.sin(sp.roll)
@@ -1226,12 +1328,15 @@ def fx_tint(a, c: Ctx):
 
 def fx_scanlines(a, c: Ctx):
     h = a.shape[0]
-    period = max(2, round(h / 300))
+    sc = c.scale("scanlines")            # size: the line spacing; the dark lines as many px thick
+    period = max(2, round(h / 300 * sc))
+    thick = min(max(1, round(sc)), period - 1)            # always a gap between lines
     factor = np.ones(h, np.float32)
     gs = c.gain("scanlines")
     if gs <= 0:
         return a
-    factor[::period] = max(0.0, 1 - (0.15 + 0.35 * c.p.intensity) * gs)
+    for i in range(thick):
+        factor[i::period] = max(0.0, 1 - (0.15 + 0.35 * c.p.intensity) * gs)
     factor *= max(0.0, 1 - 0.06 * c.p.intensity * gs * _vnoise(c.p.seed, 2, c.t * 18))   # faint flicker
     out = a.copy()
     box = _content_box(a)
@@ -1248,7 +1353,13 @@ def fx_noise(a, c: Ctx):
         return a
     vis = a[..., 3] > 0
     rng = np.random.default_rng((c.p.seed, FX_ID["noise"], 0, c.fi))     # fresh grain per frame
-    n = rng.normal(0, (3 + 10 * c.p.intensity) * gn, size=a.shape[:2])   # full size: same grain
+    cell = max(1, round(c.scale("noise")))                               # grain size in pixels
+    if cell == 1:
+        n = rng.normal(0, (3 + 10 * c.p.intensity) * gn, size=a.shape[:2])   # full size: same grain
+    else:
+        H, W = a.shape[:2]
+        n = rng.normal(0, (3 + 10 * c.p.intensity) * gn, size=(-(-H // cell), -(-W // cell)))
+        n = np.repeat(np.repeat(n, cell, 0), cell, 1)[:H, :W]
     F = _fast() if a.dtype == np.uint8 and a.shape[2] == 4 else False
     if F:
         out = np.empty(a.shape, np.uint8)
@@ -1339,9 +1450,11 @@ class _History:
         return f(k) if f else None
 
 
-def _band(c: Ctx, ev, wide: float, full_p: float, lo: float, hi: float, a):
+def _band(c: Ctx, ev, wide: float, full_p: float, lo: float, hi: float, a, sc: float = 1.0):
     """(ya, yb, xa, xb) region for a time effect: a horizontal band across the subject box (widened
-    by `wide` box-widths each side), or with probability full_p the whole box."""
+    by `wide` box-widths each side), or with probability full_p the whole box. sc (the effect's
+    size) scales the band's height and how far it reaches past the box."""
+    lo, hi, wide = lo * sc, hi * sc, wide * sc
     h, w = a.shape[:2]
     x0, y0, x1, y1 = c.bbox
     bw, bh = x1 - x0, y1 - y0
@@ -1398,11 +1511,12 @@ def fx_echo(a, c: Ctx):
         lags = list(dict.fromkeys(lags))                    # gaps can map two lags to one frame
         if not lags:
             continue
-        ya, yb, xa, xb = _band(c, ev, 0.5, 0.3, 0.2, 0.8, a)
+        sc = c.scale("echo")
+        ya, yb, xa, xb = _band(c, ev, 0.5, 0.3, 0.2, 0.8, a, sc)
         if yb - ya < 2 or xb - xa < 2:
             continue
-        ddx = (P[5] - 0.5) * 0.08 * bw * amp
-        ddy = (P[6] - 0.5) * 0.03 * bh * amp
+        ddx = (P[5] - 0.5) * 0.08 * bw * amp * sc                  # the trails drift further when bigger
+        ddy = (P[6] - 0.5) * 0.03 * bh * amp * sc
         mode = int(P[7] * 4)                                # 0/1 natural, 2 cyan, 3 magenta
         ghost = np.zeros((yb - ya, xb - xa, 4), a.dtype)
         layers = []
@@ -1449,18 +1563,19 @@ def fx_stutter(a, c: Ctx):
         if lag < 1:
             continue
         old = c.hist.get(lag)
+        sc = c.scale("stutter")
         if P[5] < 0.1:                                       # whole subject freezes
             ya, yb, xa, xb = _band(c, ev, 0.15, 1.1, 0, 0, a)
         elif P[5] < 0.4:                                     # a band across the subject
-            ya, yb, xa, xb = _band(c, ev, 0.3, 0.0, 0.04, 0.3, a)
+            ya, yb, xa, xb = _band(c, ev, 0.3, 0.0, 0.04, 0.3, a, sc)
         else:                                                # a block
-            rw, rh = bw * (0.12 + 0.6 * P[1]), bh * (0.03 + 0.25 * P[3])
+            rw, rh = bw * (0.12 + 0.6 * P[1]) * sc, bh * (0.03 + 0.25 * P[3]) * sc
             xa = int(np.clip(x0 + P[0] * max(1.0, bw - rw), 0, w))
             ya = int(np.clip(y0 + P[6] * max(1.0, bh - rh), 0, h))
             xb, yb = int(np.clip(xa + rw, 0, w)), int(np.clip(ya + rh, 0, h))
         if yb - ya < 1 or xb - xa < 1:
             continue
-        dx = int(round((c.held(ev, 1, period) - 0.5) * 0.25 * bw * amp)) if P[6] > 0.75 else 0
+        dx = int(round((c.held(ev, 1, period) - 0.5) * 0.25 * bw * amp * sc)) if P[6] > 0.75 else 0
         if out is a:
             out = a.copy()
         out[ya:yb, xa:xb] = _offset_window(old, ya, yb, xa, xb, 0, dx)
@@ -2539,7 +2654,8 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
            roll: float | None = None, tilt: float = 0.25, gains: dict | None = None,
            boost: float = 0.0, history=None, history_key=None, reveal=None, landmarks=None,
            only=(), protect=(), targets=None, feather: float = 1.0, plate=None,
-           spill: float = 0.05):
+           spill: float = 0.05, grow=0.0, lowres: float = 0.0, drops: float = 0.0,
+           scales: dict | None = None):
     """Return a glitched RGBA copy of `img` as it looks at time `t` (seconds).
 
     `img` is a PIL image (processed in 8 bit, returns a PIL image) or a float32 numpy array of
@@ -2548,11 +2664,19 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
 
     For a sequence, call once per frame with t = frame/fps, the same seed, and the same `bbox`
     (x0, y0, x1, y1 in the *input's* pixel coordinates: the area the glitch is laid out in; omit
-    to use this image's own subject box). Output is padded by `pad` per side so spills fit.
+    to use this image's own subject box). Output is padded by `pad` per side so spills fit (a
+    share of the frame; a pair = (x, y)). grow enlarges the layout box by a share of its size per
+    side (a pair = (x, y)): the glitch spreads further from the body.
+    lowres = draw the subject as if the layout box were this many pixels tall (blocks, 0 = full
+    resolution); drops 0..3 = short moments at a much lower resolution (0 = none). The frame
+    effects draw at full resolution over it; parts kept clean stay sharp.
     intensity 0..1 | tempo >1 faster events | density event-count multiplier | bursts 0..1
     calm/burst contrast | bleed px that JPEG junk may spill past the silhouette |
     gains = {effect: strength 0..3} (1 default, 0 off; event effects get more and bigger events,
-    split/tint/scanlines/noise scale their strength).
+    split/tint/scanlines/noise scale their strength). scales = {effect: size 0.1..8} (1 default):
+    how big each effect draws - blocks, strips, bands, streaks, the RGB offset, the scanline
+    spacing and thickness, echo's and stutter's bands; the JPEG blocks become 8 x n px and the
+    grain n px (n = the size rounded). tint and mosh have no size.
     3D mode (on when yaw, pitch or roll is given): yaw/pitch/roll in degrees, see Space3D |
     lock = share of the subject's turn (yaw) the glitch volume follows (1 glued, 0 ignores) |
     cam_dist = camera distance in box heights (perspective strength) | depth = half-thickness
@@ -2576,17 +2700,24 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
     """
     if seed is None:
         seed = int(np.random.SeedSequence().entropy % 2**31)
+    gains = {**DEFAULT_GAINS, **(gains or {})}
     skip = tuple(skip)
     unknown = set(skip) - set(EFFECT_ORDER)
     if unknown:
         raise ValueError(f"unknown effect(s): {sorted(unknown)}; valid: {EFFECT_ORDER}")
     p = Params(seed=int(seed) & 0x7FFFFFFF, intensity=float(np.clip(intensity, 0, 1)),
                fps=float(fps), tempo=max(0.1, float(tempo)), density=max(0.0, float(density)),
-               bursts=float(np.clip(bursts, 0, 1)), pad=max(0.0, float(pad)),
+               bursts=float(np.clip(bursts, 0, 1)), pad=pad_xy(pad),
                tint=float(np.clip(tint, 0, 1)), skip=skip, bleed=bleed, quality=quality,
                gains=tuple(sorted((k, max(0.0, float(v))) for k, v in (gains or {}).items()
                                   if float(v) != 1.0)),
-               boost=float(np.clip(boost, 0, 1)))
+               boost=float(np.clip(boost, 0, 1)), res=max(0.0, float(lowres or 0.0)),
+               drops=float(np.clip(drops or 0.0, 0, 3)),
+               scales=tuple(sorted((k, float(np.clip(float(v), 0.1, 8.0))) for k, v in (scales or {}).items()
+                                   if float(v) != 1.0)))
+    bad = {k for k, _ in p.scales} - set(EFFECT_ORDER)
+    if bad:
+        raise ValueError(f"unknown effect(s) in scales: {sorted(bad)}; valid: {EFFECT_ORDER}")
     bad = {k for k, _ in p.gains} - set(EFFECT_ORDER)
     if bad:
         raise ValueError(f"unknown effect(s) in gains: {sorted(bad)}; valid: {EFFECT_ORDER}")
@@ -2603,8 +2734,8 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
         pl = _to_work(plate, is_float)
         if pl.shape != a.shape:
             raise ValueError(f"plate is {pl.shape[1]}x{pl.shape[0]}, frame is {W}x{H}: sizes must match")
-        p = _dc_replace(p, pad=0.0)
-    py, px = int(H * p.pad), int(W * p.pad)
+        p = _dc_replace(p, pad=(0.0, 0.0))
+    py, px = int(H * p.pad[1]), int(W * p.pad[0])
     a = np.pad(a, ((py, py), (px, px), (0, 0)))
     Hp, Wp = a.shape[:2]
     if reveal is not None and reveal[0] == "hidden":
@@ -2627,6 +2758,12 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
     # pixel coordinates.
     x0, y0 = int(round(bb[0])), int(round(bb[1]))
     x1, y1 = max(x0 + 2, int(round(bb[2]))), max(y0 + 2, int(round(bb[3])))
+    box_h = y1 - y0
+    gx, gy = pad_xy(grow)
+    if gx or gy:                                            # glitch reaches further from the body
+        dx, dy = _round((x1 - x0) * gx), _round((y1 - y0) * gy)
+        x0, y0, x1, y1 = x0 - dx, y0 - dy, x1 + dx, y1 + dy
+    blk = _lowres_block(Ctx(p, t, fi, (x0, y0, x1, y1), 0), box_h) if (p.res > 0 or p.drops > 0) else 1
     rv = None
     if reveal is not None:
         kind, q = str(reveal[0]), float(np.clip(reveal[1], 0, 1))
@@ -2656,20 +2793,24 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
     spill_m = None
     if pl is not None:                                      # subject onto the plate: effects see both
         spill_m = _spill_mask(a[..., 3], float(spill), (x0, y0, x1, y1))
-        a = _over(a, pl)
-    clean = a
+        clean = _over(a, pl)
+        a = _over(_pixelate(a, blk), pl) if blk > 1 else clean   # low resolution: the subject only
+    else:
+        clean = a
 
     def run(name, img, c=None, mask=None):
         out = _FX[name](img, c or ctx)
         m = tmasks.get(name) if mask is None else mask
         return _blend(img, out, m) if m is not None else out
     space = None
-    if yaw is not None or pitch or roll:
+    if yaw is not None or pitch is not None or roll is not None:     # as documented: any angle given
         space = Space3D(math.radians(float(yaw or 0.0)) * float(lock), cam_dist, depth,
                         math.radians(float(pitch or 0.0)), math.radians(float(roll or 0.0)), tilt)
     hist = None
     if history is not None and any(n not in skip for n in TIME_FX):
         def prep(im):
+            if not is_float and isinstance(im, np.ndarray) and im.dtype == np.uint8 and im.ndim == 3:
+                im = Image.fromarray(im, "RGBA" if im.shape[2] == 4 else "RGB")   # an 8-bit array
             if isinstance(im, np.ndarray) != is_float:
                 raise ValueError("history frames must be the same type as img")
             return np.pad(_to_work(im, is_float), ((py, py), (px, px), (0, 0)))
@@ -2680,6 +2821,8 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
         for name in TIME_FX:
             if name not in skip:
                 a = run(name, a)
+    if pl is None and blk > 1:          # low resolution: the subject and its trails, sharp effects on top
+        a = _pixelate(a, blk)
 
     if space is None:
         for name in EFFECT_ORDER:
@@ -2752,12 +2895,80 @@ IO_DEFAULTS = dict(exr_space="linear", exr_alpha="premultiplied", exr_depth="hal
                    exr_compression="zip")
 
 
+_EXR_THREADS = False
+
+
 def _openexr():
+    global _EXR_THREADS
     try:
         import OpenEXR
-        return OpenEXR
     except ImportError:
         raise RuntimeError("EXR files need the OpenEXR package:  pip install OpenEXR") from None
+    if not _EXR_THREADS:
+        # OpenEXR decodes and compresses on one thread unless told otherwise (its global count
+        # starts at 0). Measured at 4K, half, ZIP: read 84 -> 40 ms, write 252 -> 136 ms with 4
+        # threads; more gain nothing. The render pool runs about cpus / 4 native workers.
+        _EXR_THREADS = True
+        try:
+            if OpenEXR.global_thread_count() == 0:
+                # a render worker gets its share of the cores (RAYON_NUM_THREADS, set_engine_threads)
+                share = int(os.environ.get("RAYON_NUM_THREADS", "0") or 0) or os.cpu_count() or 1
+                OpenEXR.set_global_thread_count(max(1, min(4, share)))
+        except AttributeError:                      # OpenEXR before 3.3: no such call
+            pass
+    return OpenEXR
+
+
+_EXR_IO = None        # glitch_native when its library has the EXR conversions, else False
+
+
+def _exr_io():
+    """glitch_native, if the EXR working-format conversions can run in the engine library (one
+    parallel pass each way; numpy needs ~2 s a 4K frame). GLITCHER_EXR_IO=numpy forces numpy."""
+    global _EXR_IO
+    if _EXR_IO is None:
+        _EXR_IO = False
+        if os.environ.get("GLITCHER_EXR_IO", "auto").strip().lower() not in ("numpy", "python", "off", "0"):
+            try:
+                import glitch_native as gn
+                if gn.has_exr_io():
+                    _EXR_IO = gn
+            except (ImportError, OSError, RuntimeError):
+                pass
+    return _EXR_IO or None
+
+
+def _exr_flags(space, alpha):
+    return (1 if space == "linear" else 0) | (2 if alpha == "premultiplied" else 0)
+
+
+class ExrRaw:
+    """An EXR frame's own values: its R, G, B, A planes as the file stores them (half or float,
+    2-D, the display window; A None when the file has no alpha). np.asarray() gives the stacked
+    float32 RGBA. Kept as planes: half a float32 stack's memory, and no copy to make one."""
+    __slots__ = ("planes",)
+
+    def __init__(self, planes):
+        self.planes = planes
+
+    @property
+    def shape(self):
+        return (*self.planes[0].shape, 4)
+
+    def __array__(self, dtype=None, copy=None):
+        one = self.planes[3] if self.planes[3] is not None else np.ones(self.planes[0].shape, np.float32)
+        out = np.empty(self.shape, np.float32)
+        for c, p in enumerate((*self.planes[:3], one)):
+            out[..., c] = p
+        return out if dtype is None else out.astype(dtype)
+
+    @staticmethod
+    def of(raw):
+        """An ExrRaw from an ExrRaw or a (H, W, 4) array."""
+        if isinstance(raw, ExrRaw):
+            return raw
+        raw = np.asarray(raw, np.float32)
+        return ExrRaw([np.ascontiguousarray(raw[..., c]) for c in range(4)])
 
 
 def srgb_encode(x):
@@ -2771,8 +2982,8 @@ def srgb_decode(y):
     return np.sign(y) * np.where(ay <= 0.04045, ay / 12.92, np.power((ay + 0.055) / 1.055, 2.4))
 
 
-def _exr_rgba(path):
-    """-> (raw RGBA float32 (H, W, 4) as stored, alpha present?) in the file's display window.
+def _exr_planes(path):
+    """-> ExrRaw of the file's R, G, B, A planes as stored, in its display window.
     Finds R, G, B, A channels, plain or inside a layer (e.g. 'beauty.R'); data windows smaller or
     larger than the display window are placed correctly."""
     OpenEXR = _openexr()
@@ -2791,33 +3002,49 @@ def _exr_rgba(path):
                 break
     if layer is None:
         raise ValueError(f"{path}: no R/G/B channels found (has: {', '.join(sorted(ch))})")
-    get = lambda c: np.asarray(ch[low[layer + c]].pixels, dtype=np.float32)
-    has_a = layer + "a" in low
-    planes = [get("r"), get("g"), get("b"), get("a") if has_a else np.ones_like(get("r"))]
-    data = np.stack(planes, -1)
+
+    def get(c):
+        v = np.asarray(ch[low[layer + c]].pixels)
+        return np.ascontiguousarray(v if v.dtype in (np.float16, np.float32) else v.astype(np.float32))
+    planes = [get("r"), get("g"), get("b"), get("a") if layer + "a" in low else None]
     hdr = f.header()
     try:
         dw = np.asarray(hdr["dataWindow"], dtype=np.int64).reshape(2, 2)
         disp = np.asarray(hdr["displayWindow"], dtype=np.int64).reshape(2, 2)
     except (KeyError, ValueError, TypeError):
-        return data, has_a
+        return ExrRaw(planes)
     W, H = int(disp[1, 0] - disp[0, 0] + 1), int(disp[1, 1] - disp[0, 1] + 1)
-    if data.shape[:2] == (H, W) and (dw == disp).all():
-        return data, has_a
-    out = np.zeros((H, W, 4), np.float32)                  # place the data window in the frame
+    if planes[0].shape == (H, W) and (dw == disp).all():
+        return ExrRaw(planes)
+    if planes[3] is None:                                  # outside the data window: transparent
+        planes[3] = np.ones(planes[0].shape, np.float16)
     ox, oy = int(dw[0, 0] - disp[0, 0]), int(dw[0, 1] - disp[0, 1])
     sx0, sy0 = max(0, -ox), max(0, -oy)
     dx0, dy0 = max(0, ox), max(0, oy)
-    w_ = min(data.shape[1] - sx0, W - dx0)
-    h_ = min(data.shape[0] - sy0, H - dy0)
-    if w_ > 0 and h_ > 0:
-        out[dy0:dy0 + h_, dx0:dx0 + w_] = data[sy0:sy0 + h_, sx0:sx0 + w_]
-    return out, has_a
+    w_ = min(planes[0].shape[1] - sx0, W - dx0)
+    h_ = min(planes[0].shape[0] - sy0, H - dy0)
+    placed = []
+    for p in planes:                                       # place the data window in the frame
+        o = np.zeros((H, W), p.dtype)
+        if w_ > 0 and h_ > 0:
+            o[dy0:dy0 + h_, dx0:dx0 + w_] = p[sy0:sy0 + h_, sx0:sx0 + w_]
+        placed.append(o)
+    return ExrRaw(placed)
+
+
+def _exr_rgba(path):
+    """-> (raw RGBA float32 (H, W, 4) as stored, alpha present?) in the file's display window."""
+    raw = _exr_planes(path)
+    return np.asarray(raw), raw.planes[3] is not None
 
 
 def exr_to_work(raw, space="linear", alpha="premultiplied"):
-    """File values -> the glitch's working image: straight alpha, display-encoded, 0..255 scale
-    (values above 255 are HDR highlights and are kept)."""
+    """File values (ExrRaw or a float RGBA array) -> the glitch's working image: straight alpha,
+    display-encoded, 0..255 scale (values above 255 are HDR highlights and are kept)."""
+    gn = _exr_io()
+    if gn is not None:
+        return gn.exr_planes_to_work(ExrRaw.of(raw).planes, _exr_flags(space, alpha))
+    raw = np.asarray(raw)
     a = np.clip(raw[..., 3], 0, 1)
     rgb = raw[..., :3].astype(np.float32)
     if alpha == "premultiplied":
@@ -2843,7 +3070,7 @@ def load_frame(path, io=None):
     (see glitch()) plus the raw file values (for exact pass-through of untouched pixels)."""
     io = {**IO_DEFAULTS, **(io or {})}
     if Path(path).suffix.lower() == ".exr":
-        raw, _ = _exr_rgba(path)
+        raw = _exr_planes(path)
         return exr_to_work(raw, io["exr_space"], io["exr_alpha"]), raw
     with Image.open(path) as im:
         im.load()
@@ -2861,13 +3088,24 @@ def resize_work(img, size):
     """Resize a working image (PIL or float array) with premultiplied filtering."""
     if isinstance(img, Image.Image):
         return img.resize(size, Image.LANCZOS)
-    a = np.clip(img[..., 3:4], 0, 255) / 255.0
-    pm = np.concatenate([img[..., :3] * a, img[..., 3:4]], -1).astype(np.float32)
-    r = np.stack([np.asarray(Image.fromarray(np.ascontiguousarray(pm[..., i]), "F")
-                             .resize(size, Image.LANCZOS)) for i in range(4)], -1)
+    # One channel at a time, the four on threads (numpy and Pillow's resize let go of the GIL):
+    # each is premultiplied straight into its own plane - no interleaved premultiplied copy of
+    # the frame, no per-channel copies out of it. The same arithmetic as one array at a time
+    # (the values are identical); ~4x faster for a 4K EXR frame (the editor resizes every
+    # previewed frame and each earlier frame its time effects read).
+    img = np.asarray(img, np.float32)
+    a = np.clip(img[..., 3], 0, 255) / np.float32(255.0)
+
+    def one(c):
+        p = np.multiply(img[..., c], a) if c < 3 else np.ascontiguousarray(img[..., 3])
+        top = float(img[..., c].max()) if c < 3 else 0.0
+        return np.asarray(Image.fromarray(p, "F").resize(size, Image.LANCZOS)), top
+    with ThreadPoolExecutor(4) as ex:
+        planes = list(ex.map(one, range(4)))
+    r = np.stack([p for p, _ in planes], -1)
     al = np.clip(r[..., 3], 0, 255)
     rgb = np.where(al[..., None] > 0.5, r[..., :3] * 255.0 / np.maximum(al[..., None], 1e-3), 0)
-    return np.dstack([np.clip(rgb, 0, float(img[..., :3].max())), al]).astype(np.float32)
+    return np.dstack([np.clip(rgb, 0, max(t for _, t in planes[:3])), al]).astype(np.float32)
 
 
 def save_frame(img, dst, io=None, raw=None, src=None, pad=(0, 0)):
@@ -2884,28 +3122,59 @@ def save_frame(img, dst, io=None, raw=None, src=None, pad=(0, 0)):
         return dst
     OpenEXR = _openexr()
     work = np.asarray(img, dtype=np.float32)                 # PIL 8-bit converts to 0..255 floats
-    out = work_to_exr(work, io["exr_space"], io["exr_alpha"])
-    if raw is not None and src is not None:
-        py, px = pad
-        rawp = np.pad(raw, ((py, py), (px, px), (0, 0)))
-        srcp = np.pad(np.where(src[..., 3:4] > 0, src, 0), ((py, py), (px, px), (0, 0)))
-        if rawp.shape == out.shape:
+    dt = np.float16 if io["exr_depth"] == "half" else np.float32
+    py, px = pad
+    keep = raw is not None and src is not None and \
+        (raw.shape[0] + 2 * py, raw.shape[1] + 2 * px) == work.shape[:2] and raw.shape[:2] == src.shape[:2]
+    gn = _exr_io()
+    if gn is not None:
+        planes = gn.work_to_exr_planes(work, _exr_flags(io["exr_space"], io["exr_alpha"]), dt,
+                                       src=src if keep else None, raw=ExrRaw.of(raw).planes if keep else None,
+                                       pad=pad)
+    else:
+        out = work_to_exr(work, io["exr_space"], io["exr_alpha"])
+        if keep:
+            rawp = np.pad(np.asarray(raw), ((py, py), (px, px), (0, 0)))
+            srcp = np.pad(np.where(src[..., 3:4] > 0, src, 0), ((py, py), (px, px), (0, 0)))
             same = np.all(work == srcp, axis=2)
             out[same] = rawp[same]
-    dt = np.float16 if io["exr_depth"] == "half" else np.float32
+        planes = [np.ascontiguousarray(out[..., i].astype(dt)) for i in range(4)]
     comp = getattr(OpenEXR, EXR_COMPRESSIONS[io["exr_compression"]])
-    chans = {c: np.ascontiguousarray(out[..., i].astype(dt)) for i, c in enumerate("RGBA")}
+    chans = dict(zip("RGBA", planes, strict=True))
     OpenEXR.File({"compression": comp, "type": OpenEXR.scanlineimage}, chans).write(str(tmp))
     os.replace(tmp, dst)
     return dst
 
 
+def _alpha_8_threshold():
+    """The smallest float32 alpha that 8-bit rounding (clip(a, 0, 1) * 255 + 0.5, truncated)
+    makes more than 8, the layout scan's 'subject here' level: a >= this <=> the 8-bit test."""
+    t = np.float32(8.5 / 255)
+    f = lambda v: int(np.float32(min(max(v, 0), 1)) * np.float32(255) + np.float32(0.5)) > 8
+    while f(np.nextafter(t, np.float32(0))):
+        t = np.nextafter(t, np.float32(0))
+    while not f(t):
+        t = np.nextafter(t, np.float32(1))
+    return np.float32(t)
+
+
+_ALPHA_8 = _alpha_8_threshold()
+
+
 def _scan(path):
     """(subject bbox or None, (W,H)) for one frame."""
     if Path(path).suffix.lower() == ".exr":
-        raw, _ = _exr_rgba(path)
-        al = Image.fromarray((np.clip(raw[..., 3], 0, 1) * 255 + 0.5).astype(np.uint8), "L")
-        return al.point(lambda v: 255 if v > 8 else 0).getbbox(), al.size
+        # the alpha plane alone, thresholded where it lies (half or float): no float32 stack,
+        # no 8-bit image
+        a = _exr_planes(path).planes
+        H, W = a[0].shape
+        if a[3] is None:
+            return (0, 0, W, H), (W, H)
+        m = a[3] >= _ALPHA_8
+        rows, cols = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0))
+        if not rows.size:
+            return None, (W, H)
+        return (int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1), (W, H)
     with Image.open(path) as im:
         al = im.convert("RGBA").getchannel("A")
         return al.point(lambda v: 255 if v > 8 else 0).getbbox(), im.size
@@ -2960,6 +3229,10 @@ class SeqHistory:
     _cache: "OrderedDict" = None          # per process: neighbouring frames get asked for again
     _bytes = 0
     BUDGET = 100_000_000
+    # the native engine reads earlier frames in place in the form it is handed them: set to
+    # glitch_native.engine_frame, frames are kept in that form (8-bit straight arrays for PNGs,
+    # premultiplied half float for EXR) instead of PIL images / float32 arrays it would copy
+    PREPARE = None
 
     def __init__(self, paths, io=None, size=None, plates=None, frames=None):
         self.paths, self.io, self.size = list(paths), io, size
@@ -2974,7 +3247,7 @@ class SeqHistory:
             from collections import OrderedDict
             cls._cache = OrderedDict()
         pk = str(self.plates[k - 1]) if self.plates and k - 1 < len(self.plates) else None
-        ck = (str(self.paths[k - 1]), self.size, json.dumps(self.io, sort_keys=True), pk)
+        ck = (str(self.paths[k - 1]), self.size, json.dumps(self.io, sort_keys=True), pk, cls.PREPARE is not None)
         if ck in cls._cache:
             cls._cache.move_to_end(ck)
             return cls._cache[ck]
@@ -2983,6 +3256,8 @@ class SeqHistory:
             nat = (img.shape[1], img.shape[0]) if isinstance(img, np.ndarray) else img.size
             img = composite_on(img, load_plate(pk, self.io, img, nat))
         img = resize_work(img, self.size) if self.size else img
+        if cls.PREPARE is not None:
+            img = cls.PREPARE(img)
         nb = img.nbytes if isinstance(img, np.ndarray) else img.width * img.height * 4
         cls._cache[ck] = img
         cls._bytes += nb
@@ -3067,7 +3342,8 @@ def _render(job):
                  roll=roll, cam_dist=camd, plate=plate,
                  history=SeqHistory(prev, io, plates=prev_plates, frames=prev_frames) if prev else None,
                  history_key=(str(src), None, str(plate_path) if plate_path else None), **{**kw, **fo})
-    pad = (0, 0) if plate is not None else (int(H * kw["pad"]), int(W * kw["pad"]))
+    padx, pady = pad_xy(kw.get("pad"))
+    pad = (0, 0) if plate is not None else (int(H * pady), int(W * padx))
     if pass_dst:
         save_pass(glitch_pass(out, img, plate, pad), pass_dst, io)
     exact = raw is not None and not kw.get("trim") and plate is None
@@ -3087,6 +3363,29 @@ WORKER_BASE_BYTES = 450_000_000
 WORKER_BYTES_PER_PX = 170
 MEMORY_SHARE = 0.75                   # of the memory free at the start, for the render workers
 NUMBA_WORKER_BYTES = 90_000_000       # Numba + LLVM + the loaded kernels, per worker (measured ~78 MB)
+# A native worker: the decoded-frame cache (NATIVE_HISTORY_BYTES, whatever the resolution), the
+# current frame and the output as float canvases, the engine's working copies, and the earlier
+# frames it reads - 8-bit, read in place (2.3), and with frame keys only the few the effects
+# read at full size, not every frame a mosh replays. Measured at 3840x2160 with heavy time
+# effects: 1.23 GB peak (2.2.1: 3.3 GB). The estimate keeps the worst case (24 earlier frames
+# of 4 bytes a pixel at a render worker's first frame) on top:
+NATIVE_WORKER_BASE_BYTES = 850_000_000
+NATIVE_WORKER_BYTES_PER_PX = 100
+# EXR: the working copy and the engine's canvases in float32, the file's own values (half, for
+# the exact pass-through) and the decoded-frame cache's half-float frames: 1.54 GB measured at
+# 3840x2160 with the heaviest time effects (2.3.2; 2.3.1: 2.20 GB, the conversions in numpy
+# made full-size temporaries). With headroom:
+NATIVE_WORKER_BYTES_PER_PX_EXR = 120
+
+
+def pool_context():
+    """How worker processes start: fresh ("spawn", as on Windows and macOS), never forked. This
+    process may have threads running by then - the engine library's (it converts EXR frames
+    since 2.3.2, whichever renderer draws them), OpenEXR's (it reads and writes on 4) - and a
+    forked child inherits their pools without the threads: its first EXR read, write or
+    conversion waits forever (seen on Linux, where fork was the default)."""
+    import multiprocessing as mp
+    return mp.get_context("spawn")
 
 
 def _numba_expected() -> bool:
@@ -3100,10 +3399,23 @@ def _numba_expected() -> bool:
         return False
 
 
-def worker_bytes(canvas_px: int) -> int:
-    """Estimated high-water memory of one render worker."""
+def worker_bytes(canvas_px: int, exr: bool = False) -> int:
+    """Estimated high-water memory of one render worker (on the renderer this process uses);
+    exr = the frames are EXR (float all the way)."""
+    if native():
+        per = NATIVE_WORKER_BYTES_PER_PX_EXR if exr else NATIVE_WORKER_BYTES_PER_PX
+        return int(NATIVE_WORKER_BASE_BYTES + per * max(1, canvas_px))
     return int(WORKER_BASE_BYTES + WORKER_BYTES_PER_PX * max(1, canvas_px)
                + (NUMBA_WORKER_BYTES if _numba_expected() else 0))
+
+
+def max_workers(requested: int) -> int:
+    """Render workers worth starting: the native engine is multithreaded itself, so it runs a
+    quarter as many processes as there are cores (file reading / writing overlap), each with its
+    share of the threads; glitch.py's renderer one per core."""
+    if native():
+        return max(1, min(int(requested), (os.cpu_count() or 1) // 4))
+    return max(1, int(requested))
 
 
 def available_memory() -> int | None:
@@ -3135,12 +3447,17 @@ def available_memory() -> int | None:
         return None
 
 
-def safe_workers(requested: int, canvas_px: int, avail: int | None = None) -> int:
+def safe_workers(requested: int, canvas_px: int, avail: int | None = None, exr: bool = False) -> int:
     """How many render workers fit in memory (at least 1, at most `requested`)."""
     avail = available_memory() if avail is None else avail
     if not avail:
         return max(1, requested)
-    return max(1, min(requested, int(avail * MEMORY_SHARE // worker_bytes(canvas_px))))
+    return max(1, min(requested, int(avail * MEMORY_SHARE // worker_bytes(canvas_px, exr))))
+
+
+def is_exr(work) -> bool:
+    """Whether a planned render reads EXR frames (for the memory estimate)."""
+    return bool(work) and Path(work[0][0]).suffix.lower() == ".exr"
 
 
 class RenderCrash(RuntimeError):
@@ -3172,12 +3489,15 @@ def canvas_px(work) -> int:
     if not work:
         return 1
     try:
-        with Image.open(work[0][0]) as im:
-            w, h = im.size
-    except OSError:
+        if is_exr(work):                       # Pillow can't open EXR (this said 1 px for them)
+            w, h = _scan(work[0][0])[1]
+        else:
+            with Image.open(work[0][0]) as im:
+                w, h = im.size
+    except (OSError, RuntimeError, ValueError):
         return 1
-    pad = float((work[0][4] or {}).get("pad") or 0.0)
-    return int(w * (1 + 2 * pad)) * int(h * (1 + 2 * pad))
+    padx, pady = pad_xy((work[0][4] or {}).get("pad"))
+    return int(w * (1 + 2 * padx)) * int(h * (1 + 2 * pady))
 
 
 def render_pool(work, workers: int, progress=None, cancel=None, log=None, chunk_fn=None) -> int:
@@ -3190,16 +3510,15 @@ def render_pool(work, workers: int, progress=None, cancel=None, log=None, chunk_
     the worker's trace). Frames are independent, so a retry gives the same pixels.
     chunk_fn replaces the per-worker function (tests use it to kill workers on purpose)."""
     log = log or (lambda m: print(m, file=sys.stderr))
-    threads, ctx = None, None
+    threads, ctx = None, pool_context()
+    cpus = os.cpu_count() or 1
     if chunk_fn is None and native():
         # The engine is multithreaded itself: a few workers (file reading and writing overlap)
-        # sharing the cores, rather than one per core. Fresh processes, not forked ones: a fork
-        # of a process whose engine threads have started would wait on threads it lacks.
-        cpus = os.cpu_count() or 1
-        workers = max(1, min(int(workers), max(1, cpus // 4)))
-        threads = max(1, cpus // workers)
-        import multiprocessing as mp
-        ctx = mp.get_context("spawn")
+        # sharing the cores, rather than one per core.
+        workers = max_workers(workers)
+    if chunk_fn is None:
+        # the engine library's threads (and OpenEXR's) per worker: the cores shared out
+        threads = max(1, cpus // max(1, int(workers)))
     chunk_fn = chunk_fn or _render_chunk
     n = len(work)
     crash_log = os.path.join(tempfile.gettempdir(), f"glitcher_worker_{os.getpid()}.log")
@@ -3274,8 +3593,33 @@ def _gather(inp: str):
     return "file", [pth]
 
 
-def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="glitch.py",
+def _xy_arg(text: str) -> tuple[float, float]:
+    """'0.1' -> (0.1, 0.1); '0.2,0.05' -> (0.2, 0.05): x (sideways), y (up and down)."""
+    try:
+        vals = [float(t) for t in str(text).replace(";", ",").split(",") if t.strip()]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected X or X,Y (numbers), got {text!r}") from None
+    if not 1 <= len(vals) <= 2 or min(vals) < 0:
+        raise argparse.ArgumentTypeError(f"expected X or X,Y (numbers >= 0), got {text!r}")
+    return (vals[0], vals[-1])
+
+
+class _SettingsParser(argparse.ArgumentParser):
+    """build_parser() for callers that aren't a command line (the editor, Resolve jobs): a bad
+    value raises PlanError with argparse's message, instead of printing the usage and exiting
+    the program (SystemExit would close the editor from inside a button's callback)."""
+
+    def error(self, message):
+        raise PlanError(message)
+
+
+def parse_settings(argv):
+    """argv -> args like the command line, but a bad value raises PlanError."""
+    return build_parser(_SettingsParser).parse_args(argv)
+
+
+def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParser:
+    ap = parser_class(prog="glitch.py",
         description="Temporally coherent glitch for transparent PNG cutouts / image sequences.",
         epilog=f"{APP_NAME} {__version__} - {PROJECT_URL} (downloads: {PROJECT_URL}/releases/latest)")
     ap.add_argument("--version", action="version", version=f"{APP_NAME} {__version__} (glitch.py)")
@@ -3306,9 +3650,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="take frame index from the trailing number in each filename")
     ap.add_argument("-n", "--frames", type=int, default=1,
                     help="for a single still: render this many time steps (default 1)")
-    ap.add_argument("--pad", type=float, default=0.0,
-                    help="canvas padding per side, as a share of the frame (default 0: output = input "
-                         "size; e.g. 0.12 leaves room for glitch reaching past the frame edge)")
+    ap.add_argument("--pad", type=_xy_arg, default=(0.0, 0.0), metavar="X[,Y]",
+                    help="canvas padding per side, as a share of the frame's width / height (default "
+                         "0: output = input size; e.g. 0.12 leaves room for glitch reaching past the "
+                         "frame edge; 0.2,0.05 pads the sides more than top and bottom)")
+    ap.add_argument("--grow", type=_xy_arg, default=(0.0, 0.0), metavar="X[,Y]",
+                    help="grow the layout box per side by this share of its width / height (default "
+                         "0): the glitch spreads further from the body. 0.3,0 = only sideways")
+    ap.add_argument("--lowres", type=float, default=0.0, metavar="PX",
+                    help="low resolution: draw the subject as if the layout box were PX pixels tall "
+                         "(blocks; e.g. 64; default 0 = full resolution). Relative to the box, so "
+                         "previews and 4K renders look the same")
+    ap.add_argument("--drops", type=float, default=0.0, metavar="S",
+                    help="resolution drops: short moments where the subject falls to a much lower "
+                         "resolution, 0..3 (1 = about one a second at full activity; default 0)")
     ap.add_argument("--tint", type=float, default=0.0, help="purple/cyan blend 0..1 (default 0)")
     ap.add_argument("--bleed", type=int, default=None, help="px JPEG junk may spill outside body")
     ap.add_argument("--jpeg-quality", type=int, default=None,
@@ -3317,6 +3672,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gain", default="", metavar="FX=S,...",
                     help="per-effect strength 0..3, e.g. jpeg=1.5,slices=0.5,noise=0 (1 = default, "
                          "0 = off); event effects get more and bigger events")
+    ap.add_argument("--scale", default="", metavar="FX=S,...",
+                    help="per-effect size 0.1..8 (1 = default), e.g. blocks=2,scanlines=3,noise=2: "
+                         "bigger blocks, strips, wave bands, sorted columns, streaks, RGB offset, "
+                         "scanline spacing; JPEG blocks of 8 x S px, grain of S px; the time "
+                         "effects' bands (echo, stutter). tint and mosh have no size")
     ap.add_argument("--trim", action="store_true", help="crop to visible pixels (single frame only)")
     ap.add_argument("--range", metavar="FIRST-LAST",
                     help="render only these frame numbers, planned with the whole sequence: layout and "
@@ -3425,6 +3785,28 @@ class PlanError(ValueError):
     """Bad arguments or inputs, reported to the user (CLI: as a usage error)."""
 
 
+# effects with a size (Ctx.scale). Tint is a colour wash; a mosh's look comes from the motion it
+# replays, and a bigger band changes little (the band already covers the moving body)
+SIZED = tuple(fx for fx in EFFECT_ORDER if fx not in ("tint", "mosh"))
+
+
+def parse_scales(text: str) -> dict:
+    """'blocks=2,scanlines=3' -> {'blocks': 2.0, 'scanlines': 3.0} (sizes 0.1..8, 1 = default)"""
+    out = {}
+    for part in filter(None, (t.strip() for t in (text or "").split(","))):
+        try:
+            k, v = part.split("=")
+            k, v = k.strip(), float(v)
+        except ValueError:
+            raise PlanError(f"--scale: expected effect=size, got {part!r}") from None
+        if k not in SIZED:
+            raise PlanError(f"--scale: {k!r} has no size; effects with one: {','.join(SIZED)}")
+        if not 0.1 <= v <= 8:
+            raise PlanError(f"--scale: size must be 0.1..8 ({part})")
+        out[k] = v
+    return out
+
+
 def parse_gains(text: str) -> dict:
     """'jpeg=1.5,slices=0' -> {'jpeg': 1.5, 'slices': 0.0}"""
     out = {}
@@ -3460,7 +3842,7 @@ def plan_render(args, notes: list | None = None, scan_cache: dict | None = None,
     bad = [s for s in skip if s not in EFFECT_ORDER]
     if bad:
         raise PlanError(f"unknown effect(s) in --skip: {bad}; valid: {','.join(EFFECT_ORDER)}")
-    gains = parse_gains(args.gain)
+    gains = {**DEFAULT_GAINS, **parse_gains(args.gain)}     # wave warp off unless asked for
     io = dict(exr_space=args.exr_space, exr_alpha=args.exr_alpha, exr_depth=args.exr_depth,
               exr_compression=args.exr_compression)
     override = None
@@ -3548,7 +3930,7 @@ def plan_render(args, notes: list | None = None, scan_cache: dict | None = None,
     scan_of = {} if scan_cache is None else scan_cache
     todo = [u for u in uniq if u not in scan_of]
     if jobs > 1 and len(todo) > 1:
-        with ProcessPoolExecutor(jobs) as ex:
+        with ProcessPoolExecutor(jobs, mp_context=pool_context()) as ex:
             scan_of.update(zip(todo, ex.map(_scan, todo, chunksize=8)))
     else:
         scan_of.update((u, _scan(u)) for u in todo)
@@ -3595,7 +3977,8 @@ def plan_render(args, notes: list | None = None, scan_cache: dict | None = None,
     kw = dict(seed=seed, intensity=args.intensity, fps=args.fps, tempo=args.tempo,
               density=args.density, bursts=args.bursts, pad=args.pad, tint=args.tint,
               skip=tuple(skip), bleed=args.bleed, quality=args.jpeg_quality, trim=args.trim,
-              lock=args.lock, depth=args.depth, tilt=args.tilt, gains=gains)
+              lock=args.lock, depth=args.depth, tilt=args.tilt, gains=gains, grow=args.grow,
+              lowres=args.lowres, drops=args.drops, scales=parse_scales(args.scale))
     angs = []
     for _, _, fr in items:
         if not is3d:
@@ -3769,10 +4152,12 @@ def main(argv=None) -> int:
     print(f"render code: {renderer() if native_on else FAST_STATUS}", file=sys.stderr)
     if jobs > 1:
         px = canvas_px(work)
-        fit = safe_workers(jobs, px)
-        if fit < jobs:
-            print(f"note: {fit} worker(s) instead of {jobs}: each needs about "
-                  f"{worker_bytes(px) / 1e9:.1f} GB", file=sys.stderr)
+        cap = max_workers(jobs)
+        exr = is_exr(work)
+        fit = safe_workers(cap, px, exr=exr)
+        if fit < cap:
+            print(f"note: {fit} worker(s) instead of {cap}: each needs about "
+                  f"{worker_bytes(px, exr) / 1e9:.1f} GB", file=sys.stderr)
         try:
             render_pool(work, fit, progress=tick)
         except RenderCrash as ex:

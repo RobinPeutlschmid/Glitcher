@@ -15,6 +15,7 @@ pub mod fx_frame;
 pub mod fx_time;
 pub mod image;
 pub mod layers;
+pub mod lowres;
 pub mod masks;
 pub mod motion;
 pub mod overlay;
@@ -25,11 +26,12 @@ pub mod sched;
 pub mod shotbox;
 pub mod spike;
 pub mod tracks;
+pub mod workfmt;
 
 pub use spike::{gc_copy_rows, gc_spike};
 
 use engine::{Engine, Scene};
-use image::{Frame, View, resample};
+use image::{Frame, Src, View, resample};
 use pixfmt::{PixFmt, input_view, write_out};
 use sched::{EFFECTS, MAX_BACK, Params};
 use std::ffi::{CStr, CString, c_char};
@@ -60,7 +62,7 @@ pub extern "C" fn gc_now_ms() -> f64 {
 }
 
 /// Version of the structs below: a host built against another layout gets an error, not junk.
-pub const GC_ABI: u32 = 8;
+pub const GC_ABI: u32 = 11;
 
 /// The look: same meaning and ranges as glitch.py's options.
 #[repr(C)]
@@ -105,7 +107,7 @@ pub struct GcParams {
                            // (whole shot or follow, see `follow`)
     pub _pad2: i32,
     pub layout: [f64; 4],  // x0, y0, x1, y1 (y down, may extend past the canvas)
-    pub box_grow: f64,     // grow the layout box by this share of its size on each side
+    pub box_grow: f64,     // grow the layout box sideways by this share of its width on each side
     pub hits: *const c_char, // "48, 112:0.6, 200:1:0.8" = frame[:strength[:seconds]]
     pub hit_len: f64,      // seconds of a hit without its own (0.5)
     // ---- appear / vanish (ABI 7)
@@ -122,24 +124,56 @@ pub struct GcParams {
     pub reveal_idx: i32,   // the transition's index (its pattern), with 2 / 3
     pub reveal_set_q: f64, // its progress 0..1, with 2 / 3
     pub landmarks: *const f64, // this frame's 33 x (x, y, visibility) in pixels, NULL = from the file
+    // ---- ABI 9
+    pub box_grow_y: f64,   // grow the layout box vertically by this share of its height (box_grow: horizontally)
+    pub res_lines: f64,    // low resolution: the subject drawn as if the layout box were this many px tall (0 = full)
+    pub res_drops: f64,    // resolution drops: short moments at a much lower resolution (0 = none, 1 = base rate, up to 3)
+    // ---- ABI 10
+    pub scales: [f64; 13], // per effect, glitch.py's order: size multiplier, 1 = default (0.1..8); the JPEG
+                           // blocks and the grain use it rounded (8 x n px blocks, n px grain); tint and mosh have none
+    // ---- ABI 11
+    pub frame_keys: *const u64, // 25 keys naming this frame (0) and the earlier ones (1..24), each
+                                // unique to the frame's pixels (0 = unknown): the mosh's motion
+                                // is then cached by them and gc_needed asks for fewer frames.
+                                // NULL = none (frames are told apart by their content)
 }
+
+/// The host's frame keys, or zeros.
+///
+/// # Safety
+/// `p.frame_keys` is NULL or addresses 25 u64.
+unsafe fn frame_keys(p: &GcParams) -> [u64; MAX_BACK + 1] {
+    let mut k = [0u64; MAX_BACK + 1];
+    if !p.frame_keys.is_null() {
+        k.copy_from_slice(unsafe { std::slice::from_raw_parts(p.frame_keys, MAX_BACK + 1) });
+    }
+    k
+}
+
+/// The app's default strengths: every effect at 1 but the wave warp (off since 2.1).
+pub const DEFAULT_GAINS: [f64; 13] = [1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 impl Default for GcParams {
     /// glitch.py's defaults (flat, no tracks, no parts).
     fn default() -> Self {
         GcParams { abi: GC_ABI, seed: 0, intensity: 0.5, fps: 25.0, tempo: 1.0, density: 1.0, bursts: 0.5, boost: 0.0,
-                   gains: [1.0; 13], tint: 0.0, quality: 0, bleed: -1, mode3d: 0, pose_flags: 0, yaw: 0.0, pitch: 0.0,
+                   gains: DEFAULT_GAINS, tint: 0.0, quality: 0, bleed: -1, mode3d: 0, pose_flags: 0, yaw: 0.0, pitch: 0.0,
                    roll: 0.0, lock: 1.0, cam_dist: 0.0, depth: 0.35, tilt: 0.25, pose_smooth: 0.0, track_offset: 0.0,
                    pose_path: std::ptr::null(), landmarks_path: std::ptr::null(), only: 0, protect: 0, targets: [0; 13],
                    overlay: 0, feather: 1.0, spill: 0.05, layout_mode: 0, _pad2: 0,
                    layout: [0.0; 4], box_grow: 0.0, hits: std::ptr::null(), hit_len: 0.5, appear: std::ptr::null(),
                    vanish: std::ptr::null(), trans_len: 1.0, follow: 0.0, motion: 0.0,
-                   reveal_set: 0, reveal_idx: 0, reveal_set_q: 0.0, landmarks: std::ptr::null() }
+                   reveal_set: 0, reveal_idx: 0, reveal_set_q: 0.0, landmarks: std::ptr::null(),
+                   box_grow_y: 0.0, res_lines: 0.0, res_drops: 0.0, scales: [1.0; 13],
+                   frame_keys: std::ptr::null() }
     }
 }
 
 /// An image the host owns: `ptr` = top row, `stride` = channel values from one row to the next
 /// (may be negative), `format` = 0 float32, 1 float16, 2 uint16, 3 uint8. NULL ptr = no image.
+/// Premultiplied, except an earlier frame (`back` of gc_render) in uint8 with GC_IMG_STRAIGHT in
+/// `flags`: straight alpha. Earlier frames in uint8-straight or float16 are read in place, no
+/// float copy (ABI 11).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GcImage {
@@ -148,7 +182,33 @@ pub struct GcImage {
     pub height: i32,
     pub stride: i64,
     pub format: i32,
-    pub _reserved: i32,
+    pub flags: i32,
+}
+
+/// GcImage flag: 8-bit straight alpha (only for gc_render's earlier frames).
+pub const GC_IMG_STRAIGHT: i32 = 1;
+
+impl GcImage {
+    /// An earlier frame as the engine reads it: 8-bit straight frames in place, everything else
+    /// through `view` (float32 in place, other formats converted into `keep`).
+    ///
+    /// # Safety
+    /// As `view`.
+    unsafe fn src(&self, keep: &mut Option<Frame>) -> Option<Src> {
+        if self.flags & GC_IMG_STRAIGHT != 0 {
+            if self.format != 3 || self.width <= 0 || self.height <= 0 {
+                return None;
+            }
+            return unsafe { Src::from_u8(self.ptr as *const u8, self.width as usize, self.height as usize,
+                                         self.stride as isize) };
+        }
+        if self.format == 1 && self.width > 0 && self.height > 0 {
+            // half float: read in place too (the app's EXR frames, Resolve's playback frames)
+            return unsafe { Src::from_f16(self.ptr as *const u16, self.width as usize, self.height as usize,
+                                          self.stride as isize) };
+        }
+        unsafe { self.view(keep) }.map(Src::F32)
+    }
 }
 
 #[repr(C)]
@@ -174,7 +234,7 @@ pub struct GcStats {
     pub reveal_q: f64,       // progress of the transition 0..1
     pub motion: f64,         // the subject's motion at this frame (1 = the shot's fast moments), -1 = not known
     pub layout_from: i32,    // 0 this frame's subject, 1 given box, 2 whole shot, 3 follow box (ABI 8)
-    pub _pad4: i32,
+    pub res_block: i32,      // low resolution: the block size used (px), 1 = full (ABI 9)
 }
 
 impl GcImage {
@@ -202,7 +262,7 @@ fn params(p: &GcParams) -> Option<Params> {
     }
     Some(Params { seed: p.seed, intensity: p.intensity, fps: p.fps, tempo: p.tempo, density: p.density,
                   bursts: p.bursts, boost: p.boost, gains: p.gains, tint: p.tint, quality: p.quality,
-                  bleed: p.bleed }.sane())
+                  bleed: p.bleed, res_lines: p.res_lines, drops: p.res_drops, scales: p.scales }.sane())
 }
 
 /// The look at `frame`: the params with that frame's hit applied. A malformed hit list is
@@ -302,6 +362,7 @@ unsafe fn scene(e: &Engine, p: &GcParams, frame: i64, w: usize, h: usize, warn: 
     info.track_frame = tf;
     let mut sc = Scene { only: p.only & 127, protect: p.protect & 127, feather: fin(p.feather, 1.0).max(0.0),
                          spill: fin(p.spill, 0.05).clamp(0.0, 1.0), box_grow: fin(p.box_grow, 0.0).clamp(0.0, 5.0),
+                         box_grow_y: fin(p.box_grow_y, 0.0).clamp(0.0, 5.0),
                          ..Default::default() };
     if p.layout_mode == 1 && p.layout.iter().all(|v| v.is_finite()) && p.layout[2] > p.layout[0] && p.layout[3] > p.layout[1] {
         sc.layout = Some((p.layout[0], p.layout[1], p.layout[2], p.layout[3]));
@@ -368,6 +429,7 @@ unsafe fn scene(e: &Engine, p: &GcParams, frame: i64, w: usize, h: usize, warn: 
             },
         }
     }
+    sc.frame_keys = unsafe { frame_keys(p) };
     if !msgs.is_empty() {
         if *warn & 16 != 0 {
             let prev = e.last_error.lock().unwrap_or_else(|e| e.into_inner()).to_string_lossy().into_owned();
@@ -710,6 +772,9 @@ fn draw_overlay(o: &View, sc: &Scene, info: &SceneInfo, st: &engine::Stats, fram
         let from = ["THIS FRAME", "GIVEN", "WHOLE SHOT", "FOLLOW"][info.layout_from.clamp(0, 3) as usize];
         lines.push(format!("LAYOUT BOX {x0} {y0} - {x1} {y1} ({from})"));
     }
+    if st.res_block > 1 {
+        lines.push(format!("LOW RES: {} PX BLOCKS", st.res_block));
+    }
     match sc.view3d {
         Some(v) => {
             let lock = fin(p.lock, 1.0);
@@ -857,7 +922,8 @@ pub unsafe extern "C" fn gc_needed(e: *const Engine, p: *const GcParams, frame: 
             (true, Some(v)) => with_motion(par, v, mo),
             _ => par,
         };
-        let ks = unsafe { &*e }.needed(&par, frame.max(0), width as usize, height as usize, max_back.max(0) as usize);
+        let keys = unsafe { frame_keys(&*p) };
+        let ks = unsafe { &*e }.needed(&par, frame.max(0), width as usize, height as usize, max_back.max(0) as usize, &keys);
         let out = unsafe { std::slice::from_raw_parts_mut(lags, MAX_BACK) };
         for (o, k) in out.iter_mut().zip(ks.iter()) {
             *o = *k as i32;
@@ -901,11 +967,11 @@ pub unsafe extern "C" fn gc_render(e: *const Engine, p: *const GcParams, frame: 
         let mut keep_cur = None;
         let Some(c) = (unsafe { cur.view(&mut keep_cur) }) else { return -1 };
         let mut keeps: Vec<Option<Frame>> = (0..MAX_BACK).map(|_| None).collect();
-        let hist: Vec<Option<View>> = if back.is_null() {
+        let hist: Vec<Option<Src>> = if back.is_null() {
             vec![None; MAX_BACK]
         } else {
             let b = unsafe { std::slice::from_raw_parts(back, MAX_BACK) };
-            b.iter().zip(keeps.iter_mut()).map(|(img, k)| unsafe { img.view(k) }).collect()
+            b.iter().zip(keeps.iter_mut()).map(|(img, k)| unsafe { img.src(k) }).collect()
         };
         // float32 output: render in place; other formats: render to float, then convert out
         let mut tmp = None;
@@ -999,6 +1065,7 @@ pub unsafe extern "C" fn gc_render(e: *const Engine, p: *const GcParams, frame: 
             s.hit = hit;
             s.motion = mv.unwrap_or(-1.0);
             s.layout_from = info.layout_from;
+            s.res_block = st.res_block as i32;
             (s.reveal, s.reveal_q) = match rv {
                 reveal::Reveal::Visible => (0, 0.0),
                 reveal::Reveal::Moving(true, q, _) => (1, q),
@@ -1032,8 +1099,8 @@ pub unsafe extern "C" fn gc_premultiply(src: *const u8, w: i32, h: i32, stride: 
                                         dst: *const GcImage, x0: i32, y0: i32) -> i32 {
     let Some(d) = (unsafe { dst.as_ref() }) else { return -1 };
     let fmt = PixFmt::from_i32(format);
-    if src.is_null() || d.ptr.is_null() || d.format != 0 || w <= 0 || h <= 0 || x0 < 0 || y0 < 0
-        || x0 + w > d.width || y0 + h > d.height || (stride as i128) < 4 * w as i128
+    if src.is_null() || d.ptr.is_null() || !(d.format == 0 || d.format == 1) || w <= 0 || h <= 0 || x0 < 0
+        || y0 < 0 || x0 + w > d.width || y0 + h > d.height || (stride as i128) < 4 * w as i128
         || !matches!(fmt, Some(PixFmt::U8) | Some(PixFmt::F32)) {
         return -1;
     }
@@ -1041,9 +1108,16 @@ pub unsafe extern "C" fn gc_premultiply(src: *const u8, w: i32, h: i32, stride: 
     let (sb, db) = (src as usize, d.ptr as usize);
     let (ss, ds) = (stride as usize, d.stride as usize);
     let u8in = fmt == Some(PixFmt::U8);
+    let half = d.format == 1;
     use rayon::prelude::*;
-    (0..h).into_par_iter().for_each(|y| {
-        let out = unsafe { std::slice::from_raw_parts_mut((db as *mut f32).add((y0 + y) * ds + 4 * x0), 4 * w) };
+    (0..h).into_par_iter().for_each_init(|| if half { vec![0f32; 4 * w] } else { Vec::new() }, |buf, y| {
+        // a half-float destination (glitch.py keeps earlier EXR frames so): the float values,
+        // rounded to half once
+        let out: &mut [f32] = if half {
+            &mut buf[..]
+        } else {
+            unsafe { std::slice::from_raw_parts_mut((db as *mut f32).add((y0 + y) * ds + 4 * x0), 4 * w) }
+        };
         if u8in {
             let s = unsafe { std::slice::from_raw_parts((sb as *const u8).add(y * ss), 4 * w) };
             for (o, p) in out.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
@@ -1061,6 +1135,12 @@ pub unsafe extern "C" fn gc_premultiply(src: *const u8, w: i32, h: i32, stride: 
                 o[1] = p[1] / 255.0 * a;
                 o[2] = p[2] / 255.0 * a;
                 o[3] = a;
+            }
+        }
+        if half {
+            let o = unsafe { std::slice::from_raw_parts_mut((db as *mut u16).add((y0 + y) * ds + 4 * x0), 4 * w) };
+            for (o, &v) in o.iter_mut().zip(out.iter()) {
+                *o = pixfmt::f32_to_f16(v);
             }
         }
     });
@@ -1111,4 +1191,148 @@ pub unsafe extern "C" fn gc_unpremultiply(src: *const GcImage, x0: i32, y0: i32,
         }
     });
     0
+}
+
+/// `gc_unpremultiply` to float32 for a frame that came in as float (glitch.py's EXR working
+/// format), handing back the input's own values where the render left a pixel as it was: where
+/// `src` equals `cur` (the canvas the frame went in as) and the pixel lies in `orig` (the
+/// straight 0..255 frame, `ow` x `oh`, `ostride` elements per row, placed at (`ox`, `oy`) on the
+/// canvas), `dst` gets `orig`'s value (all zero where its alpha is <= 0, alpha clipped to
+/// 0..255) - the straight -> premultiplied -> straight round trip is off by ~1e-5, and the EXR
+/// writer copies untouched pixels from the file only when they compare equal. 0 = ok, -1 = bad
+/// arguments.
+///
+/// # Safety
+/// `src` and `cur` are valid float32 images of one size; `orig` addresses `oh` rows of `4 * ow`
+/// floats; `dst` addresses `h` rows of `4 * w` floats, `stride` apart.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gc_unpremultiply_keep(src: *const GcImage, cur: *const GcImage, x0: i32, y0: i32, w: i32,
+                                               h: i32, dst: *mut f32, stride: i64, orig: *const f32, ow: i32,
+                                               oh: i32, ostride: i64, ox: i32, oy: i32) -> i32 {
+    let (Some(s), Some(c)) = (unsafe { src.as_ref() }, unsafe { cur.as_ref() }) else { return -1 };
+    if orig.is_null() || c.ptr.is_null() || c.format != 0 || c.width != s.width || c.height != s.height
+        || ow <= 0 || oh <= 0 || ox < 0 || oy < 0 || (ostride as i128) < 4 * ow as i128 {
+        return -1;
+    }
+    let r = unsafe { gc_unpremultiply(src, x0, y0, w, h, dst as *mut u8, stride, 0) };
+    if r != 0 {
+        return r;
+    }
+    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let (sb, cb, db, ob) = (s.ptr as usize, c.ptr as usize, dst as usize, orig as usize);
+    let (ss, cs, ds, os) = (s.stride as usize, c.stride as usize, stride as usize, ostride as usize);
+    let (ow, oh, ox, oy) = (ow as usize, oh as usize, ox as usize, oy as usize);
+    use rayon::prelude::*;
+    (0..h).into_par_iter().for_each(|j| {
+        let y = y0 + j;
+        if y < oy || y >= oy + oh {
+            return;                                    // padding stays as rendered (zero)
+        }
+        let p = unsafe { std::slice::from_raw_parts((sb as *const f32).add(y * ss + 4 * x0), 4 * w) };
+        let q = unsafe { std::slice::from_raw_parts((cb as *const f32).add(y * cs + 4 * x0), 4 * w) };
+        let o = unsafe { std::slice::from_raw_parts_mut((db as *mut f32).add(j * ds), 4 * w) };
+        let orow = unsafe { std::slice::from_raw_parts((ob as *const f32).add((y - oy) * os), 4 * ow) };
+        for i in 0..w {
+            let x = x0 + i;
+            if x < ox || x >= ox + ow {
+                continue;
+            }
+            let (a, b) = (&p[4 * i..4 * i + 4], &q[4 * i..4 * i + 4]);
+            if a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3] {
+                let v = &orow[4 * (x - ox)..4 * (x - ox) + 4];
+                let d = &mut o[4 * i..4 * i + 4];
+                if v[3] <= 0.0 {
+                    d.fill(0.0);
+                } else {
+                    d.copy_from_slice(&[v[0], v[1], v[2], v[3].clamp(0.0, 255.0)]);
+                }
+            }
+        }
+    });
+    0
+}
+
+/// One frame's channel planes (R, G, B, A; half or float each, `formats` 1 / 0, `strides`
+/// elements per row; a null alpha plane reads as 1) -> glitch.py's EXR working image in `dst`
+/// (straight RGBA float32 on a 0..255 scale, `dst_stride` elements per row). `flags`: 1 = the
+/// file is linear (sRGB-encode), 2 = premultiplied (unpremultiply). 0 = ok, -1 = bad arguments.
+///
+/// # Safety
+/// Each plane addresses `h` rows of `w` values of its format; `dst` `h` rows of `4 * w` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gc_planes_to_work(planes: *const *const u8, formats: *const i32, strides: *const i64,
+                                           w: i32, h: i32, flags: i32, dst: *mut f32, dst_stride: i64) -> i32 {
+    if planes.is_null() || formats.is_null() || strides.is_null() || dst.is_null() || w <= 0 || h <= 0
+        || (dst_stride as i128) < 4 * w as i128 {
+        return -1;
+    }
+    let Some(pl) = (unsafe { host_planes(planes, formats, strides, w) }) else { return -1 };
+    if matches!(pl[0], workfmt::Plane::One) || matches!(pl[1], workfmt::Plane::One) || matches!(pl[2], workfmt::Plane::One) {
+        return -1;
+    }
+    unsafe { workfmt::planes_to_work(&pl, w as usize, h as usize, flags, dst, dst_stride as usize) };
+    0
+}
+
+/// glitch.py's working image (w x h straight RGBA float32 0..255, `work_stride` elements per
+/// row) -> output planes R, G, B, A (`out_format` 1 = half, rounded to nearest even, 0 = float;
+/// `out_stride` elements per row). `flags` as gc_planes_to_work. With `src` (the working image
+/// the frame was rendered from, `sw` x `sh`, `src_stride` elements per row, at (`px`, `py`) in
+/// the output, w = sw + 2 px, h = sh + 2 py) and `raw` (that file's planes, as
+/// gc_planes_to_work), pixels the render left untouched get the file's own values exactly.
+/// 0 = ok, -1 = bad arguments.
+///
+/// # Safety
+/// `work` addresses `h` rows of `4 * w` floats; `src` `sh` rows of `4 * sw`; each raw plane `sh`
+/// rows of `sw` values; each output plane `h` rows of `w` values of `out_format`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gc_work_to_planes(work: *const f32, w: i32, h: i32, work_stride: i64, flags: i32,
+                                           src: *const f32, sw: i32, sh: i32, src_stride: i64, px: i32, py: i32,
+                                           raw: *const *const u8, raw_formats: *const i32, raw_strides: *const i64,
+                                           out: *const *mut u8, out_format: i32, out_stride: i64) -> i32 {
+    let fmt = PixFmt::from_i32(out_format);
+    if work.is_null() || out.is_null() || w <= 0 || h <= 0 || (work_stride as i128) < 4 * w as i128
+        || (out_stride as i128) < w as i128 || !matches!(fmt, Some(PixFmt::F16) | Some(PixFmt::F32)) {
+        return -1;
+    }
+    let outs = unsafe { std::slice::from_raw_parts(out, 4) };
+    if outs.iter().any(|p| p.is_null()) {
+        return -1;
+    }
+    let op = [0, 1, 2, 3].map(|c| workfmt::OutPlane { ptr: outs[c] as usize, stride: out_stride as usize });
+    let keep = if src.is_null() {
+        None
+    } else {
+        if raw.is_null() || raw_formats.is_null() || raw_strides.is_null() || sw <= 0 || sh <= 0 || px < 0
+            || py < 0 || sw as i64 + 2 * px as i64 != w as i64 || sh as i64 + 2 * py as i64 != h as i64
+            || (src_stride as i128) < 4 * sw as i128 {
+            return -1;
+        }
+        let Some(rp) = (unsafe { host_planes(raw, raw_formats, raw_strides, sw) }) else { return -1 };
+        Some(workfmt::Keep { src: src as usize, sw: sw as usize, sh: sh as usize, stride: src_stride as usize,
+                             px: px as usize, py: py as usize, raw: rp })
+    };
+    unsafe { workfmt::work_to_planes(work, w as usize, h as usize, work_stride as usize, flags, keep, &op,
+                                     fmt.unwrap()) };
+    0
+}
+
+/// Four host planes as engine planes (`None` for a bad format or stride).
+unsafe fn host_planes(planes: *const *const u8, formats: *const i32, strides: *const i64, w: i32)
+                      -> Option<[workfmt::Plane; 4]> {
+    let (p, f, s) = unsafe {
+        (std::slice::from_raw_parts(planes, 4), std::slice::from_raw_parts(formats, 4),
+         std::slice::from_raw_parts(strides, 4))
+    };
+    let mut out = [workfmt::Plane::One; 4];
+    for c in 0..4 {
+        if p[c].is_null() {
+            continue;
+        }
+        if (s[c] as i128) < w as i128 {
+            return None;
+        }
+        out[c] = unsafe { workfmt::Plane::new(p[c], PixFmt::from_i32(f[c])?, s[c] as usize)? };
+    }
+    Some(out)
 }

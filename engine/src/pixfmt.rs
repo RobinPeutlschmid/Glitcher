@@ -97,6 +97,73 @@ pub fn f32_to_f16(f: f32) -> u16 {
     sign | v as u16
 }
 
+/// Half floats -> f32 for a whole slice: the CPU's F16C instructions where it has them (x86-64;
+/// exact, so the same values as `f16_to_f32`), else `f16_to_f32` per value. A 4K RGBA frame is
+/// 33 M values; the per-value function costs ~3 ns each.
+pub fn halves_to_f32(src: &[u16], dst: &mut [f32]) {
+    let n = src.len().min(dst.len());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if f16c() {
+        // SAFETY: the CPU has F16C and AVX (checked)
+        done = unsafe { x86::halves_to_f32(&src[..n], &mut dst[..n]) };
+    }
+    for (o, &v) in dst[done..n].iter_mut().zip(&src[done..n]) {
+        *o = f16_to_f32(v);
+    }
+}
+
+/// f32 -> half floats for a whole slice (round to nearest even, like `f32_to_f16`; F16C where
+/// the CPU has it - the same bits, NaN payloads aside).
+pub fn f32_to_halves(src: &[f32], dst: &mut [u16]) {
+    let n = src.len().min(dst.len());
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if f16c() {
+        // SAFETY: as above
+        done = unsafe { x86::f32_to_halves(&src[..n], &mut dst[..n]) };
+    }
+    for (o, &v) in dst[done..n].iter_mut().zip(&src[done..n]) {
+        *o = f32_to_f16(v);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn f16c() -> bool {
+    std::is_x86_feature_detected!("f16c") && std::is_x86_feature_detected!("avx")
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    /// Whole blocks of 8; returns how many values were converted.
+    #[target_feature(enable = "avx,f16c")]
+    pub unsafe fn halves_to_f32(src: &[u16], dst: &mut [f32]) -> usize {
+        let n = src.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            unsafe {
+                let h = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
+            }
+        }
+        n
+    }
+
+    #[target_feature(enable = "avx,f16c")]
+    pub unsafe fn f32_to_halves(src: &[f32], dst: &mut [u16]) -> usize {
+        let n = src.len() / 8 * 8;
+        for i in (0..n).step_by(8) {
+            unsafe {
+                let f = _mm256_loadu_ps(src.as_ptr().add(i));
+                let h = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(f);
+                _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, h);
+            }
+        }
+        n
+    }
+}
+
 /// A host image in any format as an engine view: float32 in place, others converted into
 /// `keep` (which the view then borrows).
 ///
@@ -117,9 +184,7 @@ pub unsafe fn input_view(ptr: *mut u8, w: usize, h: usize, stride: isize, fmt: P
         match fmt {
             PixFmt::F16 => {
                 let src = unsafe { std::slice::from_raw_parts(p as *const u16, 4 * w) };
-                for (o, &v) in row.iter_mut().zip(src) {
-                    *o = f16_to_f32(v);
-                }
+                halves_to_f32(src, row);
             }
             PixFmt::U16 => {
                 let src = unsafe { std::slice::from_raw_parts(p as *const u16, 4 * w) };
@@ -155,9 +220,7 @@ pub unsafe fn write_out(src: &View, ptr: *mut u8, stride: isize, fmt: PixFmt) {
             PixFmt::F32 => unsafe { std::slice::from_raw_parts_mut(p as *mut f32, 4 * w) }.copy_from_slice(s),
             PixFmt::F16 => {
                 let d = unsafe { std::slice::from_raw_parts_mut(p as *mut u16, 4 * w) };
-                for (o, &v) in d.iter_mut().zip(s) {
-                    *o = f32_to_f16(v);
-                }
+                f32_to_halves(s, d);
             }
             PixFmt::U16 => {
                 let d = unsafe { std::slice::from_raw_parts_mut(p as *mut u16, 4 * w) };
@@ -178,6 +241,38 @@ pub unsafe fn write_out(src: &View, ptr: *mut u8, stride: isize, fmt: PixFmt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slice_conversions_match_the_scalar_ones() {
+        // every half value, and f32 values around every half boundary (ties, subnormals,
+        // overflow), through the fast path and the scalar one
+        let halves: Vec<u16> = (0..=u16::MAX).collect();
+        let mut f = vec![0f32; halves.len()];
+        halves_to_f32(&halves, &mut f);
+        for (&h, &v) in halves.iter().zip(&f) {
+            let s = f16_to_f32(h);
+            assert!(v.to_bits() == s.to_bits() || (v.is_nan() && s.is_nan()), "{h:#x}");
+        }
+        let mut xs = Vec::new();
+        for &v in f.iter().filter(|v| v.is_finite()) {
+            let b = v.to_bits();
+            for d in [0u32, 1, 2, 0xFFF, 0x1000, 0x1001, 0x1FFF] {
+                xs.push(f32::from_bits(b.wrapping_add(d)));
+                xs.push(f32::from_bits(b.wrapping_sub(d)));
+            }
+        }
+        xs.extend([65504.0, 65519.0, 65520.0, 1e9, -1e9, f32::INFINITY, f32::NEG_INFINITY, 1e-30, -0.0]);
+        let mut h = vec![0u16; xs.len()];
+        f32_to_halves(&xs, &mut h);
+        for (&x, &got) in xs.iter().zip(&h) {
+            let want = f32_to_f16(x);
+            if x.is_nan() {
+                assert!(f16_to_f32(got).is_nan());
+            } else {
+                assert_eq!(got, want, "{x:e} ({:#x})", x.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn every_half_round_trips() {

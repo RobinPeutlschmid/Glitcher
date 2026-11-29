@@ -95,7 +95,7 @@ def test_noise_exact(F):
     from types import SimpleNamespace
     for i in range(8):
         a = edge_rgba(rng, (int(rng.integers(1, 120)), int(rng.integers(1, 120)), 4))
-        c = SimpleNamespace(gain=lambda fx, g=0.5 + i: g, p=SimpleNamespace(seed=i, intensity=i / 7), fi=i * 3)
+        c = SimpleNamespace(gain=lambda fx, g=0.5 + i: g, p=SimpleNamespace(seed=i, intensity=i / 7), fi=i * 3, scale=lambda fx: 1.0)
         with numpy_only():
             ref = glitch.fx_noise(a, c)
         assert np.array_equal(glitch.fx_noise(a, c), ref), i

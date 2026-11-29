@@ -35,7 +35,7 @@ fn flip<T: Copy>(v: &[T]) -> Vec<T> {
 fn img<T>(v: &mut [T], format: i32) -> GcImage {
     // pointer to the top row = the last row in memory; stride negative, in channel values
     let top = unsafe { v.as_mut_ptr().add(4 * W * (H - 1)) } as *mut c_void;
-    GcImage { ptr: top, width: W as i32, height: H as i32, stride: -(4 * W as i64), format, _reserved: 0 }
+    GcImage { ptr: top, width: W as i32, height: H as i32, stride: -(4 * W as i64), format, flags: 0 }
 }
 
 fn params() -> GcParams {
@@ -62,13 +62,13 @@ fn float16_playback_frames_render_like_float32() {
             st
         };
         // all float32
-        let back32: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut f32s[i - k], 0) } else { GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 0, _reserved: 0 } }).collect();
+        let back32: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut f32s[i - k], 0) } else { GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 0, flags: 0 } }).collect();
         let mut out32 = vec![0f32; 4 * W * H];
         let cur32 = img(&mut f32s[i], 0);
         let st = render(cur32, &back32, img(&mut out32, 0));
         glitched += (st.echo + st.stutter + st.mosh > 0) as usize;
         // all float16, and a mix (current float32, history float16) like the log showed
-        let back16: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut f16s[i - k], 1) } else { GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 1, _reserved: 0 } }).collect();
+        let back16: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut f16s[i - k], 1) } else { GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 1, flags: 0 } }).collect();
         let mut out16 = vec![0u16; 4 * W * H];
         let cur16 = img(&mut f16s[i], 1);
         render(cur16, &back16, img(&mut out16, 1));
@@ -153,7 +153,7 @@ fn layout_box_and_hits() {
         (o, st)
     };
     // a given layout box is used as is, then grown by 10 % of its size each side
-    let p = GcParams { layout_mode: 1, layout: [20.0, 10.0, 180.0, 110.0], box_grow: 0.1, ..Default::default() };
+    let p = GcParams { layout_mode: 1, layout: [20.0, 10.0, 180.0, 110.0], box_grow: 0.1, box_grow_y: 0.1, ..Default::default() };
     let (_, st) = render(&p, 4);
     assert_eq!(st.bbox, [4, 0, 196, 120]);
     let (_, st) = render(&GcParams::default(), 4);
@@ -201,5 +201,90 @@ fn glitch_matte_marks_what_the_glitch_made() {
     let calm = GcParams { gains: [0.0; 13], ..p };
     assert_eq!(unsafe { gc_render(e, &calm, 4, &cur, std::ptr::null(), std::ptr::null(), &img(&mut o, 0), &img(&mut m, 0), &mut st) }, 0);
     assert!(m.iter().all(|&v| v == 0.0));
+    unsafe { gc_engine_free(e) };
+}
+
+#[test]
+fn straight_8bit_history_renders_exactly_like_its_float_conversion() {
+    // the app hands its decoded PNGs (8-bit, straight alpha) as earlier frames; the engine reads
+    // them pixel by pixel with gc_premultiply's arithmetic, so the result is bit-identical to
+    // converting them to premultiplied float first
+    let e = gc_engine_new();
+    let p = params();
+    let straight: Vec<Vec<u8>> = (0..40)
+        .map(|i| {
+            frame(i).chunks(4).flat_map(|q| {
+                let a = q[3];
+                let s = |c: f32| if a > 0.0 { (c / a * 255.0 + 0.5) as u8 } else { 0 };
+                [s(q[0]), s(q[1]), s(q[2]), (a * 255.0 + 0.5) as u8]
+            }).collect()
+        })
+        .collect();
+    let mut flipped: Vec<Vec<u8>> = straight.iter().map(|f| flip(f)).collect();
+    // their float conversion, through the engine's own converter
+    let mut floats: Vec<Vec<f32>> = (0..40).map(|_| vec![0f32; 4 * W * H]).collect();
+    for (s, f) in straight.iter().zip(floats.iter_mut()) {
+        let dst = GcImage { ptr: f.as_mut_ptr() as *mut c_void, width: W as i32, height: H as i32, stride: 4 * W as i64, format: 0, flags: 0 };
+        assert_eq!(unsafe { gc_premultiply(s.as_ptr(), W as i32, H as i32, 4 * W as i64, 3, &dst, 0, 0) }, 0);
+    }
+    let mut fl: Vec<Vec<f32>> = floats.iter().map(|f| flip(f)).collect();
+    let none = GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 0, flags: 0 };
+    let mut glitched = 0;
+    for i in 0..40usize {
+        let mut cur = fl[i].clone();
+        let run = |back: &[GcImage], cur: &mut Vec<f32>| {
+            let mut out = vec![0f32; 4 * W * H];
+            let mut st = GcStats::default();
+            let r = unsafe { gc_render(e, &p, i as i64, &img(cur, 0), back.as_ptr(), std::ptr::null(), &img(&mut out, 0), std::ptr::null(), &mut st) };
+            assert_eq!(r, 0);
+            (out, st)
+        };
+        let back_f: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut fl[i - k], 0) } else { none }).collect();
+        let back_u: Vec<GcImage> = (1..=24)
+            .map(|k| if k <= i { GcImage { flags: GC_IMG_STRAIGHT, ..img(&mut flipped[i - k], 3) } } else { none })
+            .collect();
+        let (a, st) = run(&back_f, &mut cur);
+        let (b, _) = run(&back_u, &mut cur);
+        assert!(a == b, "frame {i}: 8-bit straight history differs from its float conversion");
+        glitched += (st.echo + st.stutter + st.mosh > 0) as usize;
+    }
+    assert!(glitched > 10, "only {glitched} frames had time effects");
+    // the flag is for 8-bit earlier frames only
+    let mut f = fl[0].clone();
+    let bad = GcImage { flags: GC_IMG_STRAIGHT, ..img(&mut f, 0) };
+    let back: Vec<GcImage> = (0..24).map(|k| if k == 0 { bad } else { none }).collect();
+    let mut out = vec![0f32; 4 * W * H];
+    let mut st = GcStats::default();
+    assert_eq!(unsafe { gc_render(e, &p, 5, &img(&mut fl[5], 0), back.as_ptr(), std::ptr::null(), &img(&mut out, 0), std::ptr::null(), &mut st) }, 0);
+    unsafe { gc_engine_free(e) };
+}
+
+#[test]
+fn half_float_history_is_read_in_place_exactly() {
+    // float16 earlier frames are read in place now; the result must be bit-identical to the
+    // same frames widened to float32 first (what the engine used to do with a copy)
+    let e = gc_engine_new();
+    let p = params();
+    let f16s: Vec<Vec<u16>> = (0..40).map(|i| flip(&frame(i)).iter().map(|&v| f32_to_f16(v * 1.7)).collect()).collect();
+    let mut f16m = f16s.clone();
+    let mut widened: Vec<Vec<f32>> = f16s.iter().map(|f| f.iter().map(|&v| f16_to_f32(v)).collect()).collect();
+    let none = GcImage { ptr: std::ptr::null_mut(), width: 0, height: 0, stride: 0, format: 0, flags: 0 };
+    let mut used = 0;
+    for i in 0..40usize {
+        let mut cur = widened[i].clone();
+        let mut run = |back: &[GcImage]| {
+            let mut out = vec![0f32; 4 * W * H];
+            let mut st = GcStats::default();
+            assert_eq!(unsafe { gc_render(e, &p, i as i64, &img(&mut cur, 0), back.as_ptr(), std::ptr::null(), &img(&mut out, 0), std::ptr::null(), &mut st) }, 0);
+            (out, st)
+        };
+        let b16: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut f16m[i - k], 1) } else { none }).collect();
+        let b32: Vec<GcImage> = (1..=24).map(|k| if k <= i { img(&mut widened[i - k], 0) } else { none }).collect();
+        let (a, st) = run(&b16);
+        let (b, _) = run(&b32);
+        assert!(a == b, "frame {i}: half-float history read in place differs");
+        used += (st.echo + st.stutter + st.mosh > 0) as usize;
+    }
+    assert!(used > 10);
     unsafe { gc_engine_free(e) };
 }

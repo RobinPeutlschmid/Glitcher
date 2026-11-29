@@ -2,7 +2,7 @@
 //! node relies on, checked on a synthetic figure.
 
 use glitch_core::engine::{Engine, FLAG_3D, FLAG_PARTS, FLAG_PLATE, FLAG_ROLLED, Scene};
-use glitch_core::image::Frame;
+use glitch_core::image::{Frame, View};
 use glitch_core::layers::Mask;
 use glitch_core::masks::{Landmarks, PartMask, Spill};
 use glitch_core::sched::{EFFECTS, Params};
@@ -237,7 +237,7 @@ fn plates_composite_and_spill_stays_near_the_subject() {
     // an empty frame is the clean plate
     let mut empty = Frame::new(W, H);
     let mut out = Frame::new(W, H);
-    let st = e.render_scene(&p, 5, empty.view(), &[], out.view(), Some(pl.view()), &Scene::default());
+    let st = e.render_scene::<View>(&p, 5, empty.view(), &[], out.view(), Some(pl.view()), &Scene::default());
     assert!(st.flags & FLAG_PLATE != 0);
     assert_eq!(out.data, pl.data);
 }
@@ -289,4 +289,66 @@ fn appear_and_vanish() {
     // vanishing at the very end: almost nothing left
     let (f, _) = render(&e, &p, 9, None, &Scene { reveal: Reveal::Moving(false, 1.0, 1), ..Default::default() });
     assert!(cover(&f) < 0.1 * full, "{} vs {full}", cover(&f));
+}
+
+#[test]
+fn low_resolution_draws_blocks_and_keeps_protected_parts_sharp() {
+    let e = Engine::new();
+    // the effects off: only the low resolution changes the picture
+    let mut p = Params { seed: 2, intensity: 0.0, res_lines: 40.0, ..Default::default() };
+    p.gains = [0.0; 13];
+    let p = p.sane();
+    for (mode, view) in [(0, None), (1, view3d(25.0, 0.0, 10.0))] {
+        let (f, st) = render(&e, &p, 5, None, &Scene { view3d: view, ..Default::default() });
+        let (x0, y0, _, y1) = st.bbox.unwrap();
+        let b = ((y1 - y0) as f64 / 40.0).round() as usize;
+        assert_eq!(st.res_block, b, "mode {mode}");
+        assert!(valid(&f));
+        // every pixel equals its block's corner (the grid starts at the canvas corner)
+        for y in 0..H {
+            for x in 0..W {
+                let (cx, cy) = (x / b * b, y / b * b);
+                assert_eq!(f.data[4 * (y * W + x)..4 * (y * W + x) + 4], f.data[4 * (cy * W + cx)..4 * (cy * W + cx) + 4],
+                           "mode {mode} ({x},{y})");
+            }
+        }
+        let _ = x0;
+    }
+    // the head kept clean stays sharp; on a plate the result is still opaque everywhere
+    let (src, lm) = figure(5);
+    let (f, _) = render(&e, &p, 5, None, &Scene { lm: Some(lm), protect: 2, ..Default::default() });
+    let head = PartMask::new(&lm, 2, W, H, 1.0);
+    for y in 0..H {
+        for x in 0..W {
+            let k = 4 * (y * W + x);
+            if head.at(x, y) >= 0.999 {
+                assert_eq!(&f.data[k..k + 4], &src.data[k..k + 4]);
+            }
+        }
+    }
+    let mut pl = plate();
+    let (f, st) = render(&e, &p, 5, Some(&mut pl), &Scene::default());
+    assert!(st.flags & FLAG_PLATE != 0 && f.data.chunks(4).all(|q| (q[3] - 1.0).abs() < 1e-5));
+    // off: untouched
+    let mut q = p.clone();
+    q.res_lines = 0.0;
+    let (f, st) = render(&e, &q, 5, None, &Scene::default());
+    assert_eq!(st.res_block, 1);
+    assert_eq!(f.data, figure(5).0.data);
+}
+
+#[test]
+fn box_grow_works_per_axis() {
+    let e = Engine::new();
+    let p = loud(3);
+    let base = render(&e, &p, 6, None, &Scene::default()).1.bbox.unwrap();
+    let sc = Scene { box_grow: 0.5, box_grow_y: 0.0, ..Default::default() };
+    let b = render(&e, &p, 6, None, &sc).1.bbox.unwrap();
+    let bw = base.2 - base.0;
+    assert_eq!((b.1, b.3), (base.1, base.3));
+    assert_eq!((b.0, b.2), (base.0 - (bw as f64 * 0.5).round() as i64, base.2 + (bw as f64 * 0.5).round() as i64));
+    let sc = Scene { box_grow: 0.0, box_grow_y: 0.25, ..Default::default() };
+    let b = render(&e, &p, 6, None, &sc).1.bbox.unwrap();
+    assert_eq!((b.0, b.2), (base.0, base.2));
+    assert!(b.1 < base.1 && b.3 > base.3);
 }

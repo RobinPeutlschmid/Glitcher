@@ -23,6 +23,9 @@ pub const SPLIT: usize = 6;
 pub const TINT: usize = 7;
 pub const SCANLINES: usize = 8;
 pub const NOISE: usize = 9;
+/// Resolution drops: not one of the 13 effects (no gain slot, no part target); its events run
+/// on their own random stream (id 14), so turning drops on changes no other effect's events.
+pub const DROPS: usize = 13;
 /// Deepest look-back, in frames.
 pub const MAX_BACK: usize = 24;
 /// In 3D roughly half the planes face away and half of the rest sit behind the body, so more
@@ -43,6 +46,7 @@ pub fn schedule(fx: usize) -> (f64, f64, f64) {
         ECHO => (1.2, 0.4, 1.4),
         STUTTER => (3.0, 0.15, 0.7),
         MOSH => (0.8, 0.35, 1.0),
+        DROPS => (1.2, 0.08, 0.45),
         _ => (0.0, 0.1, 0.2),                                  // the continuous effects have no events
     }
 }
@@ -60,12 +64,16 @@ pub struct Params {
     pub tint: f64,       // 0..1 colour wash
     pub quality: i32,    // JPEG quality 1..100, 0 = from the intensity
     pub bleed: i32,      // px JPEG junk may spill past the silhouette, < 0 = 3 % of the width
+    pub res_lines: f64,  // low resolution: the layout box drawn this many pixels tall, 0 = full
+    pub drops: f64,      // resolution drops: 0 = none, 1 = the base rate, up to 3
+    pub scales: [f64; 13], // per effect: size multiplier (1 = default), see Ctx::scale
 }
 
 impl Default for Params {
     fn default() -> Self {
         Params { seed: 0, intensity: 0.5, fps: 25.0, tempo: 1.0, density: 1.0, bursts: 0.5, boost: 0.0,
-                 gains: [1.0; 13], tint: 0.0, quality: 0, bleed: -1 }
+                 gains: [1.0; 13], tint: 0.0, quality: 0, bleed: -1, res_lines: 0.0, drops: 0.0,
+                 scales: [1.0; 13] }
     }
 }
 
@@ -81,6 +89,11 @@ impl Params {
         self.boost = f(self.boost, 0.0).clamp(0.0, 1.0);
         self.tint = f(self.tint, 0.0).clamp(0.0, 1.0);
         self.quality = self.quality.clamp(0, 100);
+        self.res_lines = f(self.res_lines, 0.0).clamp(0.0, 100_000.0);
+        self.drops = f(self.drops, 0.0).clamp(0.0, 3.0);
+        for s in self.scales.iter_mut() {
+            *s = f(*s, 1.0).clamp(0.1, 8.0);
+        }
         for g in self.gains.iter_mut() {
             *g = f(*g, 1.0).max(0.0);
         }
@@ -286,7 +299,14 @@ impl Ctx {
     }
 
     pub fn gain(&self, fx: usize) -> f64 {
-        self.p.gains[fx]
+        // drops get more with the moment's boost (hits, fast motion), as the effects do on hits
+        if fx == DROPS { self.p.drops * (1.0 + self.p.boost) } else { self.p.gains[fx] }
+    }
+
+    /// How big effect `fx` draws (1 = default): blocks, strips, bands, streaks, offsets and line
+    /// spacing are multiplied by it; the JPEG blocks and the grain by its rounded value.
+    pub fn scale(&self, fx: usize) -> f64 {
+        self.p.scales.get(fx).copied().unwrap_or(1.0)
     }
 
     /// The frame an event started on.

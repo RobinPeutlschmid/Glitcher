@@ -29,9 +29,10 @@ the clip estimate_pose.py saw, enter that frame).
 
 PARTS = { "face", "head", "torso", "arms", "hands", "legs", "feet" }
 
--- the effects, in the engine's (glitch.py's) order: id, label
+-- the effects, in the engine's (glitch.py's) order: id, label[, default strength (1); the wave
+-- warp is off unless turned up, as in the app]
 EFFECTS = {
-    { "Jpeg", "JPEG" }, { "Blocks", "Blocks" }, { "Slices", "Slices" }, { "Wave", "Wave" },
+    { "Jpeg", "JPEG" }, { "Blocks", "Blocks" }, { "Slices", "Slices" }, { "Wave", "Wave", 0 },
     { "Sort", "Pixel sort" }, { "Smear", "Smear" }, { "Split", "RGB split" }, { "Tint", "Tint" },
     { "Scanlines", "Scanlines" }, { "Noise", "Noise" }, { "Echo", "Echo" }, { "Stutter", "Stutter" },
     { "Mosh", "Mosh" },
@@ -130,7 +131,8 @@ function Create()
             { CCS_AddString = "Whole shot" }, { CCS_AddString = "Follow the subject" },
         }) end)
         add(function() InFollow = slider("Follow smoothing (s)", "FollowSmoothing", 0.4, 0, 3) end)
-        add(function() InBoxGrow = slider("Box grow", "BoxGrow", 0, 0, 1) end)
+        add(function() InBoxGrow = slider("Box grow X (sideways)", "BoxGrow", 0, 0, 1) end)
+        add(function() InBoxGrowY = slider("Box grow Y (up / down)", "BoxGrowY", 0, 0, 1) end)
         add(function() InMotion = slider("Motion-reactive", "Motion", 0, 0, 1) end)
         add(function() InBtnRescan = button("Rescan shot", "LayoutRescan") end)
         add(function() InHits = text("Hits (frame[:strength[:seconds]], ...)", "Hits") end)
@@ -153,10 +155,24 @@ function Create()
     group("Effects", "GroupEffects", function(add)
         -- strength per effect, glitch.py's order (1 = default, 0 = off, up to 3)
         for i, e in ipairs(EFFECTS) do
-            add(function() InGain[i - 1] = slider(e[2], "Gain" .. e[1], 1.0, 0, 3) end)
+            add(function() InGain[i - 1] = slider(e[2], "Gain" .. e[1], e[3] or 1.0, 0, 3) end)
         end
         add(function() InTint = slider("Tint amount", "TintAmount", 0.0, 0, 1) end)
         add(function() InQuality = slider("JPEG quality (0 = from intensity)", "Quality", 0, 0, 100, true) end)
+        add(function() InLowRes = slider("Low res (px tall, 0 = full)", "LowRes", 0, 0, 400, false, 0, 1e5) end)
+        add(function() InDrops = slider("Resolution drops", "ResDrops", 0, 0, 2, false, 0, 3) end)
+    end)
+
+    InSize = {}
+    group("Effect sizes", "GroupSizes", function(add)
+        -- how big each effect draws (1 = default, up to 8): blocks, strips, bands, streaks, the
+        -- RGB offset, scanline spacing; JPEG blocks of 8 x n px, grain of n px. Tint and mosh
+        -- have none (a mosh's look is the motion it replays).
+        for i, e in ipairs(EFFECTS) do
+            if e[1] ~= "Tint" and e[1] ~= "Mosh" then
+                add(function() InSize[i - 1] = slider(e[2] .. " size", "Size" .. e[1], 1.0, 0.25, 4, false, 0.1, 8) end)
+            end
+        end
     end)
 
     group("3D", "Group3D", function(add)
@@ -240,18 +256,20 @@ typedef struct { uint32_t abi; uint32_t seed; double intensity, fps, tempo, dens
                  uint32_t only; uint32_t protect; uint32_t targets[13]; uint32_t overlay; double feather; double spill;
                  int32_t layout_mode; int32_t pad2_; double layout[4]; double box_grow; const char* hits; double hit_len;
                  const char* appear; const char* vanish; double trans_len; double follow; double motion;
-                 int32_t reveal_set; int32_t reveal_idx; double reveal_set_q; const double* landmarks; } GcParams8;
+                 int32_t reveal_set; int32_t reveal_idx; double reveal_set_q; const double* landmarks;
+                 double box_grow_y; double res_lines; double res_drops; double scales[13];
+                 const uint64_t* frame_keys; } GcParams11;
 typedef struct { void* ptr; int32_t width; int32_t height; int64_t stride; int32_t format; int32_t reserved; } GcImage;
 typedef struct { double ms; int32_t echo, stutter, mosh, has_box; int32_t bbox[4]; int32_t frame_fx[10];
-                 int32_t flags; int32_t warn; int32_t has_view; int32_t pad_; double view[4]; double hit; int32_t reveal; int32_t pad3_; double reveal_q; double motion; int32_t layout_from; int32_t pad4_; } GcStats8;
+                 int32_t flags; int32_t warn; int32_t has_view; int32_t pad_; double view[4]; double hit; int32_t reveal; int32_t pad3_; double reveal_q; double motion; int32_t layout_from; int32_t res_block; } GcStats11;
 const char* gc_version(void);
 void gc_sizes(int32_t*);
 void* gc_engine_new(void);
 void gc_engine_free(void*);
 const char* gc_last_error(void*);
 int32_t gc_parse_targets(void*, const char*, uint32_t*);
-int32_t gc_needed(void*, const GcParams8*, int64_t, int32_t, int32_t, int32_t, int32_t*);
-int32_t gc_render(void*, const GcParams8*, int64_t, const GcImage*, const GcImage*, const GcImage*, const GcImage*, const GcImage*, GcStats8*);
+int32_t gc_needed(void*, const GcParams11*, int64_t, int32_t, int32_t, int32_t, int32_t*);
+int32_t gc_render(void*, const GcParams11*, int64_t, const GcImage*, const GcImage*, const GcImage*, const GcImage*, const GcImage*, GcStats11*);
 double gc_now_ms(void);
 int32_t gc_shot_open(void*, const char*, int64_t, int64_t, int64_t, int32_t, int32_t);
 int32_t gc_shot_missing(void*, int64_t*, int32_t);
@@ -266,7 +284,7 @@ int32_t gc_pose_missing(void*, int64_t*, int32_t);
 int32_t gc_pose_feed(void*, int64_t, const GcImage*);
 int32_t gc_pose_status(void*, GcPoseStatus*);
 ]])
-local GC_ABI = 8
+local GC_ABI = 11
 local MAX_BACK = 24
 
 local lib, lib_from, engine
@@ -315,7 +333,7 @@ local function layout_problem(l)
     if not pcall(function() l.gc_sizes(sz) end) or not pcall(function() return l.gc_pose_sizes end) then
         return "too old for this Glitcher.fuse: use the glitch_core built with it"
     end
-    local want = { ffi.sizeof("GcParams8"), ffi.sizeof("GcImage"), ffi.sizeof("GcStats8") }
+    local want = { ffi.sizeof("GcParams11"), ffi.sizeof("GcImage"), ffi.sizeof("GcStats11") }
     local got = { sz[0], sz[1], sz[2] }
     l.gc_pose_sizes(sz)
     want[4], want[5], got[4], got[5] = ffi.sizeof("GcPoseJob"), ffi.sizeof("GcPoseStatus"), sz[0], sz[1]
@@ -429,10 +447,10 @@ local function gc_image(img, into)
     return into
 end
 
-local P = ffi.new("GcParams8")
+local P = ffi.new("GcParams11")
 local lags = ffi.new("int32_t[24]")
 local back = ffi.new("GcImage[24]")
-local cur_i, out_i, plate_i, stats = ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcStats8")
+local cur_i, out_i, plate_i, stats = ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcStats11")
 local targets_text, targets_ok = nil, true
 
 local function val(inp, req) return inp:GetValue(req).Value end
@@ -845,6 +863,7 @@ function Process(req)
     local f = InFPS:GetValue(req).Value
     P.fps = (f and f > 0) and f or comp_fps()
     for i = 0, 12 do P.gains[i] = InGain[i]:GetValue(req).Value end
+    for i = 0, 12 do P.scales[i] = InSize[i] and InSize[i]:GetValue(req).Value or 1.0 end
     P.tint = InTint:GetValue(req).Value
     P.quality = math.floor(InQuality:GetValue(req).Value + 0.5)
     P.bleed = -1
@@ -879,7 +898,8 @@ function Process(req)
     local _ = val(InPoseReloads, req)                         -- part of the inputs: Reload re-renders
     local pose_state = pose_tick(L, req, cur, frame)
     layout_tick(L, req, cur, frame, w, h)
-    P.box_grow = val(InBoxGrow, req)
+    P.box_grow, P.box_grow_y = val(InBoxGrow, req), val(InBoxGrowY, req)
+    P.res_lines, P.res_drops = val(InLowRes, req), val(InDrops, req)
     local hits_s = tostring(val(InHits, req) or "")             -- referenced until gc_render returns
     P.hits, P.hit_len = hits_s, val(InHitLen, req)
     local appear_s, vanish_s = tostring(val(InAppear, req) or ""), tostring(val(InVanish, req) or "")
@@ -948,13 +968,13 @@ function Process(req)
         if math.floor(stats.flags / bit) % 2 == 1 then modes[#modes + 1] = name end
     end
     table.sort(modes)
-    dlog(dbg, ("t=%s flags=%s in=%s start=%s fps=%.3g max_back=%d need=%d [%s] track=%s hit=%.2f reveal=%s out=%s -> view=%s layout=%s motion=%.2f r=%d echo=%d stutter=%d mosh=%d frame=%s box=%s mode=%s warn=%d %.1fms")
+    dlog(dbg, ("t=%s flags=%s in=%s start=%s fps=%.3g max_back=%d need=%d [%s] track=%s hit=%.2f reveal=%s out=%s -> view=%s layout=%s motion=%.2f res=%d r=%d echo=%d stutter=%d mosh=%d frame=%s box=%s mode=%s warn=%d %.1fms")
         :format(tostring(req.Time), req_flags(req), img_desc(img), tostring(comp_start()), P.fps, max_back, n,
                 table.concat(got, " "), tostring(frame + P.track_offset), stats.hit,
                 ({ [0] = "visible", "appearing", "vanishing", "hidden" })[stats.reveal] .. (((stats.reveal == 1 or stats.reveal == 2) and (" %.2f"):format(stats.reveal_q)) or ""),
                 img_desc(out),
                 stats.has_view ~= 0 and ("yaw %.1f pitch %.1f roll %.1f cam %.2f"):format(stats.view[0], stats.view[1], stats.view[2], stats.view[3]) or "2d",
-                ({ [0] = "frame", "given", "shot", "follow" })[stats.layout_from] or "?", stats.motion,
+                ({ [0] = "frame", "given", "shot", "follow" })[stats.layout_from] or "?", stats.motion, stats.res_block,
                 r, stats.echo, stats.stutter, stats.mosh,
                 table.concat(ffx, ","),
                 stats.has_box ~= 0 and ("%d,%d-%d,%d"):format(stats.bbox[0], stats.bbox[1], stats.bbox[2], stats.bbox[3]) or "none",

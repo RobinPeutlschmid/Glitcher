@@ -78,8 +78,26 @@ GLOBALS = [  # key, label, min, max, step, default, cli flag
     ("spill", "Spill into plate", 0.0, 1.0, 0.05, 0.05, "--spill"),
     ("tint", "Tint (purple/cyan)", 0.0, 1.0, 0.01, 0.0, "--tint"),
     ("follow", "Follow subject (s, 0 = fixed)", 0.0, 2.0, 0.05, 0.0, "--follow"),
-    ("pad", "Canvas padding", 0.0, 0.4, 0.01, 0.0, "--pad"),
+    ("grow_x", "Box grow X (sideways)", 0.0, 1.0, 0.01, 0.0, "--grow"),
+    ("grow_y", "Box grow Y (up / down)", 0.0, 1.0, 0.01, 0.0, None),
+    ("pad_x", "Canvas padding X", 0.0, 0.4, 0.01, 0.0, "--pad"),
+    ("pad_y", "Canvas padding Y", 0.0, 0.4, 0.01, 0.0, None),
+    ("lowres", "Low res (px tall, 0 = full)", 0.0, 400.0, 1.0, 0.0, "--lowres"),
+    ("drops", "Resolution drops", 0.0, 2.0, 0.05, 0.0, "--drops"),
 ]
+# settings shown as two sliders, given as one X,Y option (the Y slider has no flag of its own)
+XY_PAIRS = {"grow_x": "grow_y", "pad_x": "pad_y"}
+
+
+def migrate_settings(d: dict) -> dict:
+    """Settings or a preset from an older version -> today's keys. Before 2.1 the canvas padding
+    was one value for both axes ("pad")."""
+    d = dict(d)
+    if "pad" in d:
+        old = d.pop("pad")
+        d.setdefault("pad_x", old)
+        d.setdefault("pad_y", old)
+    return d
 EFFECT_LABELS = {
     "jpeg": "JPEG corruption", "blocks": "Block copies", "slices": "Horizontal tears",
     "wave": "Wave warp", "sort": "Pixel sort", "smear": "Vertical smears",
@@ -257,9 +275,10 @@ PLAYBACK_NUMBA = False
 
 
 def _new_pool(which: str) -> ProcessPoolExecutor:
+    # fresh processes, not forks of the editor (see glitch.pool_context)
     if which == "live_pool":
-        return ProcessPoolExecutor(1)
-    return ProcessPoolExecutor(max(1, _cpus() - 1),
+        return ProcessPoolExecutor(1, mp_context=glitch.pool_context())
+    return ProcessPoolExecutor(max(1, _cpus() - 1), mp_context=glitch.pool_context(),
                                initializer=None if PLAYBACK_NUMBA else glitch.numpy_worker_init)
 
 
@@ -322,7 +341,9 @@ def preset_defaults() -> dict:
     for key, _l, _lo, _hi, _st, default, _f in GLOBALS:
         d[key] = default
     for fx in glitch.EFFECT_ORDER:
-        d[f"on_{fx}"], d[f"gain_{fx}"], d[f"target_{fx}"] = True, 1.0, "all"
+        d[f"on_{fx}"], d[f"gain_{fx}"], d[f"target_{fx}"] = fx not in glitch.OFF_BY_DEFAULT, 1.0, "all"
+        if fx in glitch.SIZED:
+            d[f"size_{fx}"] = 1.0
     for pt in glitch.PARTS:
         d[f"only_{pt}"] = d[f"protect_{pt}"] = False
     d["timing"] = {"keys": [], "hits": [], "extra": {}, "trans": []}
@@ -355,21 +376,41 @@ def preset_argv(s: dict, with_output: bool = True, curve_tmp: Path | None = None
     curve_tmp for previews)."""
     if not s.get("input"):
         raise glitch.PlanError("no input chosen")
+    labels = {k: lab for k, lab, *_ in GLOBALS}
+    labels.update(seed="Seed", fps="Frame rate")
+
+    def num(key):
+        """A number field's value; a half-typed or non-number one says which field it is (a
+        settings() value is None while a spinbox holds text that isn't a number)."""
+        try:
+            return float(s[key])
+        except (TypeError, ValueError, KeyError):
+            raise glitch.PlanError(f"{labels.get(key, key)}: not a number ({s.get(key)!r})") from None
+
     a = [s["input"]]
     if with_output and s.get("output"):
         a += ["-o", s["output"]]
-    a += ["-s", str(int(s["seed"] or 0)), "--fps", f"{float(s['fps'] or 25):g}"]
+    a += ["-s", str(int(num("seed"))), "--fps", f"{num('fps') or 25:g}"]
     for key, _l, _lo, _hi, _st, _d, flag in GLOBALS:
-        a += [flag, f"{float(s[key]):g}"]
+        if flag is None:
+            continue
+        if key in XY_PAIRS:
+            a += [flag, f"{num(key):g},{num(XY_PAIRS[key]):g}"]
+        else:
+            a += [flag, f"{num(key):g}"]
     if s.get("jpeg_quality"):
         a += ["--jpeg-quality", str(int(s["jpeg_quality"]))]
     skip = [fx for fx in glitch.EFFECT_ORDER if not s[f"on_{fx}"]]
     if skip:
         a += ["--skip", ",".join(skip)]
     gains = [f"{fx}={float(s[f'gain_{fx}']):g}" for fx in glitch.EFFECT_ORDER
-             if s[f"on_{fx}"] and abs(float(s[f"gain_{fx}"]) - 1.0) > 1e-9]
+             if s[f"on_{fx}"] and abs(float(s[f"gain_{fx}"]) - glitch.default_gain(fx)) > 1e-9]
     if gains:
         a += ["--gain", ",".join(gains)]
+    size = lambda fx: min(8.0, max(0.1, _flt(s.get(f"size_{fx}"), 1.0) or 1.0))   # noqa: E731
+    sizes = [f"{fx}={size(fx):g}" for fx in glitch.SIZED if s[f"on_{fx}"] and abs(size(fx) - 1.0) > 1e-9]
+    if sizes:
+        a += ["--scale", ",".join(sizes)]
     if s.get("pose"):
         a += ["--pose", s["pose"]]
     if s.get("plate"):
@@ -436,7 +477,7 @@ def load_preset_file(path) -> dict:
     if not isinstance(d, dict):
         raise ValueError(f"{path}: not a preset (expected a JSON object)")
     s = preset_defaults()
-    s.update({k: v for k, v in d.items() if v is not None})
+    s.update({k: v for k, v in migrate_settings(d).items() if v is not None})
     for k in PATH_KEYS:
         s[k] = native_path(s.get(k)) or ""
     return s
@@ -474,7 +515,7 @@ def job_settings(job: dict) -> dict:
         s[k] = job.get(k, "")
     if job.get("fps"):
         s["fps"] = float(job["fps"])
-    s["pad"] = 0.0
+    s["pad_x"] = s["pad_y"] = 0.0
     s["glitch_pass"] = True
     s["format"] = job.get("format") or s.get("format") or "exr"
     if job.get("exr_space") in ("linear", "display"):
@@ -643,7 +684,7 @@ class App:
 
         def scrollable(pad=0):
             outer = ttk.Frame(self.nb)
-            canvas = tk.Canvas(outer, width=440, highlightthickness=0)
+            canvas = tk.Canvas(outer, width=500, highlightthickness=0)
             sb = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
             inner = ttk.Frame(canvas, padding=pad)
             win = canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -742,17 +783,26 @@ class App:
         s2.pack(side="left")
         s2.bind("<KeyRelease>", lambda _e: self._settings_changed())
 
-        e = self._section(left, "Effects (strength: 1 = default, 0 = off, up to 3)", "effects")
+        e = self._section(left, "Effects (strength: 1 = default, 0 = off, up to 3; × = size)", "effects")
         for fx in glitch.EFFECT_ORDER:
             row = ttk.Frame(e)
             row.pack(fill="x")
-            on = self.vars[f"on_{fx}"] = tk.BooleanVar(value=True)
+            on = self.vars[f"on_{fx}"] = tk.BooleanVar(value=fx not in glitch.OFF_BY_DEFAULT)
             ttk.Checkbutton(row, text=EFFECT_LABELS[fx], variable=on, width=16,
                             command=self._settings_changed).pack(side="left")
             tv = self.vars[f"target_{fx}"] = tk.StringVar(value="all")
-            cb = ttk.Combobox(row, textvariable=tv, values=TARGET_CHOICES, width=6, state="readonly")
+            cb = ttk.Combobox(row, textvariable=tv, values=TARGET_CHOICES, width=5, state="readonly")
             cb.pack(side="left", padx=(0, 4))
             cb.bind("<<ComboboxSelected>>", lambda _e: self._settings_changed())
+            if fx in glitch.SIZED:          # how big it draws: x0.25 .. x8 (tint has no size)
+                sv = self.vars[f"size_{fx}"] = tk.DoubleVar(value=1.0)
+                ttk.Label(row, text="×").pack(side="left")
+                sb = ttk.Spinbox(row, from_=0.25, to=8.0, increment=0.25, textvariable=sv, width=3,
+                                 command=self._settings_changed)
+                sb.pack(side="left", padx=(0, 4))
+                sb.bind("<KeyRelease>", lambda _e: self._settings_changed())
+            else:
+                ttk.Label(row, text="", width=5).pack(side="left")
             gv = self.vars[f"gain_{fx}"] = tk.DoubleVar(value=1.0)
             self._scale(row, gv, 0.0, 3.0, 0.05, self._settings_changed
                      ).pack(side="left", fill="x", expand=True)
@@ -2391,6 +2441,7 @@ class App:
         return d
 
     def apply_settings(self, d: dict):
+        d = migrate_settings(d)
         self._missing_paths = []
         paths = {k: native_path(d[k]) for k in PATH_KEYS if k in d}
         d = {k: v for k, v in d.items() if k not in PATH_KEYS}
@@ -2452,7 +2503,7 @@ class App:
     @staticmethod
     def _plan_from_argv(argv, scan_cache):
         """Pure function (no Tk access), safe to run in a background thread."""
-        args = glitch.build_parser().parse_args(argv)
+        args = glitch.parse_settings(argv)
         return glitch.plan_render(args, scan_cache=scan_cache, check_alpha=False)
 
     def _make_plan(self):
@@ -2491,7 +2542,10 @@ class App:
         return json.dumps([[x for x in argv if x != str(self._tmp_curve)], stamp, self.timing_state()])
 
     def pscale(self) -> float:
-        return int(self.vars["pscale"].get().rstrip("%")) / 100.0
+        try:                                     # a preset or prefs file may hold anything here
+            return min(1.0, max(0.05, int(self.vars["pscale"].get().rstrip("%")) / 100.0))
+        except (ValueError, tk.TclError):
+            return 0.5
 
     # ----------------------------------------------------------------- events
     def _pick_input_dir(self):
@@ -2582,8 +2636,6 @@ class App:
             try:
                 plan = self._plan_from_argv(argv, cache)
                 self.q.put(("planned", key, plan, cache))
-            except SystemExit:                          # argparse error
-                self.q.put(("error", "invalid settings"))
             except Exception as ex:                   # noqa: BLE001
                 self.q.put(("error", f"{ex}"))
         threading.Thread(target=work, daemon=True).start()
@@ -2653,9 +2705,6 @@ class App:
             return                                      # still scanning: 'planned' will call back
         try:
             plan, key = self._make_plan()
-        except SystemExit:                              # argparse rejected a value
-            self.set_status("⚠ invalid setting (check the number fields)", error=True)
-            return
         except Exception as ex:                         # noqa: BLE001
             self.set_status(f"⚠ {ex}", error=True)
             return
@@ -2707,9 +2756,6 @@ class App:
             return
         try:
             plan, key = self._make_plan()
-        except SystemExit:
-            self.set_status("⚠ invalid setting (check the number fields)", error=True)
-            return
         except Exception as ex:                       # noqa: BLE001
             self.set_status(f"⚠ {ex}", error=True)
             return
@@ -2791,7 +2837,7 @@ class App:
                 argv += ["--range", f"{int(rg[0])}-{int(rg[1])}"]   # only the frames Resolve uses
             if not self.vars["output"].get().strip():
                 raise glitch.PlanError("choose an output folder")
-            args = glitch.build_parser().parse_args(argv)
+            args = glitch.parse_settings(argv)
             plan = glitch.plan_render(args, scan_cache=self.scan_cache, check_alpha=False)
         except Exception as ex:                       # noqa: BLE001
             messagebox.showerror("Cannot render", str(ex))
@@ -2811,10 +2857,12 @@ class App:
         self.play_pool.shutdown(wait=True, cancel_futures=True)   # gone before memory is measured
         self.play_pool = None
         px = glitch.canvas_px(work)
-        workers = glitch.safe_workers(_cpus(), px)
-        if workers < _cpus():
-            self.set_status(f"Rendering with {workers} of {_cpus()} workers: each needs about "
-                            f"{glitch.worker_bytes(px) / 1e9:.1f} GB "
+        cap = glitch.max_workers(_cpus())
+        exr = glitch.is_exr(work)
+        workers = glitch.safe_workers(cap, px, exr=exr)
+        if workers < cap:
+            self.set_status(f"Rendering with {workers} of {cap} workers: each needs about "
+                            f"{glitch.worker_bytes(px, exr) / 1e9:.1f} GB "
                             f"and that's what fits in free memory.", note=True)
 
         def run():
@@ -2959,8 +3007,10 @@ class App:
         for key, _l, _lo, _hi, _st, default, _f in GLOBALS:
             self.vars[key].set(default)     # includes motion (0 = off)
         for fx in glitch.EFFECT_ORDER:
-            self.vars[f"on_{fx}"].set(True)
+            self.vars[f"on_{fx}"].set(fx not in glitch.OFF_BY_DEFAULT)
             self.vars[f"gain_{fx}"].set(1.0)
+            if fx in glitch.SIZED:
+                self.vars[f"size_{fx}"].set(1.0)
         self.vars["jpeg_quality"].set(0)
         for fx in glitch.EFFECT_ORDER:
             self.vars[f"target_{fx}"].set("all")

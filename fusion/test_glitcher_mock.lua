@@ -107,6 +107,7 @@ local function input(id)
 end
 local results = {}
 mattes = {}
+defaults = {}
 ids, nests = {}, {}
 self = {
     AddInput = function(_, name, id, a)
@@ -115,6 +116,7 @@ self = {
         if a.INPID_InputControl == "FileControl" then assert(a.LINKID_DataType == "Text", id) end
         if a.LBLC_DropDownButton then nests[#nests + 1] = { id = id, n = a.LBLC_NumInputs, first = #ids + 1 } end
         ids[#ids + 1] = id
+        defaults[id] = a.INP_Default
         if values[id] == nil then
             if a.INPS_DefaultText ~= nil then values[id] = a.INPS_DefaultText else values[id] = a.INP_Default end
         end
@@ -511,3 +513,69 @@ local m2 = tonumber(logline(20):match(" motion=([%-%d.]+)"))
 assert(m1 and m2 and m1 >= 0 and m2 >= 0, "no motion value: " .. tostring(m1) .. " " .. tostring(m2))
 values.Motion, values.DebugLog = 0, 0
 print("mock run OK: glitch matte, follow box, motion")
+
+-- 2.1: the wave warp off by default; the layout box grown per axis; low resolution
+assert(defaults.GainWave == 0 and defaults.GainJpeg == 1, "wave warp should default to 0, the rest to 1")
+assert(defaults.LowRes == 0 and defaults.ResDrops == 0 and defaults.BoxGrowY == 0)
+values.DebugLog = 1
+local function box_of(t)
+    local l = logline(t)
+    local x0, y0, x1, y1 = l:match(" box=(%-?%d+),(%-?%d+)%-(%-?%d+),(%-?%d+)")
+    return tonumber(x0), tonumber(y0), tonumber(x1), tonumber(y1), l
+end
+values.LayoutBox, values.BoxGrow, values.BoxGrowY = 1, 0, 0
+local ax0, ay0, ax1, ay1 = box_of(12)
+values.BoxGrowY = 0.5
+local bx0, by0, bx1, by1 = box_of(12)
+assert(bx0 == ax0 and bx1 == ax1 and by0 < ay0 and by1 > ay1, ("box grow Y: %s,%s-%s,%s -> %s,%s-%s,%s")
+       :format(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1))
+values.BoxGrowY = 0
+local saved = {}
+for _, e in ipairs({ "Jpeg", "Blocks", "Slices", "Wave", "Sort", "Smear", "Split", "Tint", "Scanlines",
+                     "Noise", "Echo", "Stutter", "Mosh" }) do saved[e] = values["Gain" .. e]; values["Gain" .. e] = 0 end
+values.LowRes = 12
+local _, _, _, _, l = box_of(14)
+local b = tonumber(l:match(" res=(%d+)"))
+assert(b and b >= 2, "low res not used: " .. l)
+local o = results[14]
+-- every pixel equals the top-left pixel of its block
+for y = 0, H - 1, 3 do
+    for x = 0, W - 1, 3 do
+        local cx, cy = x - x % b, y - y % b
+        for c = 0, 3 do
+            assert(math.abs(o:get(4 * (y * W + x) + c) - o:get(4 * (cy * W + cx) + c)) < 1e-3,
+                   ("not blocky at %d,%d (block %d)"):format(x, y, b))
+        end
+    end
+end
+values.LowRes = 0
+assert(tonumber(logline(14):match(" res=(%d+)")) == 1, "low res still on")
+for e, v in pairs(saved) do values["Gain" .. e] = v end
+values.DebugLog = 0
+print("mock run OK: box grow X/Y, low resolution, wave off by default")
+
+-- 2.2: a size per effect (not tint); 1 by default; bigger blocks change more pixels
+assert(defaults.SizeBlocks == 1 and defaults.SizeScanlines == 1 and defaults.SizeTint == nil)
+local function changed_at(t)
+    Process({ Time = t, IsPreCalc = function() return false end })
+    local o, src, n = results[t], at(t), 0
+    for i = 0, W * H - 1 do
+        local d = 0
+        for c = 0, 3 do d = math.max(d, math.abs(o:get(4 * i + c) - src:get(4 * i + c))) end
+        if d * 255 >= 1 then n = n + 1 end
+    end
+    return n
+end
+for _, e in ipairs({ "Jpeg", "Blocks", "Slices", "Wave", "Sort", "Smear", "Split", "Tint", "Scanlines",
+                     "Noise", "Echo", "Stutter", "Mosh" }) do saved[e] = values["Gain" .. e]; values["Gain" .. e] = 0 end
+values.GainBlocks, values.Intensity, values.Bursts = 3, 1, 0
+local small, big = 0, 0
+for _, t in ipairs({ 5, 11, 17, 23, 29, 35 }) do
+    values.SizeBlocks = 0.5; small = small + changed_at(t)
+    values.SizeBlocks = 3;   big = big + changed_at(t)
+end
+assert(big > small * 1.5, ("block size: %d px at 0.5, %d px at 3"):format(small, big))
+values.SizeBlocks = 1
+for e, v in pairs(saved) do values["Gain" .. e] = v end
+values.Intensity, values.Bursts = 0.5, 0.5
+print("mock run OK: effect sizes")

@@ -14,7 +14,7 @@
 use crate::fx_frame::{Area, Before};
 use std::sync::Arc;
 use crate::fx_time::{Hist, echo, mosh, needed, stutter};
-use crate::image::{Frame, Rect, View, alpha_box, boxes, copy, over};
+use crate::image::{Frame, Rect, Src, View, alpha_box, boxes, copy, over};
 use crate::layers::{Mask, Roll, Tiles, mix, rotate_back, rotate_in, run_layered, run_masked};
 use crate::masks::{Allow, Landmarks, PartMask, Spill};
 use crate::motion::Caches;
@@ -53,16 +53,21 @@ pub struct Scene {
     pub spill: f64,
     /// The layout box to use instead of this frame's subject box (the whole shot's).
     pub layout: Option<(f64, f64, f64, f64)>,
-    /// Grow the layout box by this share of its size on each side.
+    /// Grow the layout box by these shares of its width / height on each side.
     pub box_grow: f64,
+    pub box_grow_y: f64,
     /// Appear / vanish at this frame (seed of the transition patterns: the look's seed).
     pub reveal: crate::reveal::Reveal,
+    /// The host's keys for this frame (0) and the earlier ones (1..=24), 0 = none: see
+    /// motion::frame_id.
+    pub frame_keys: [u64; crate::sched::MAX_BACK + 1],
 }
 
 impl Default for Scene {
     fn default() -> Self {
         Scene { view3d: None, lm: None, only: 0, protect: 0, targets: [0; 13], feather: 1.0, spill: 0.05, layout: None,
-                box_grow: 0.0, reveal: crate::reveal::Reveal::Visible }
+                box_grow: 0.0, box_grow_y: 0.0, reveal: crate::reveal::Reveal::Visible,
+                frame_keys: [0; crate::sched::MAX_BACK + 1] }
     }
 }
 
@@ -78,6 +83,8 @@ pub struct Stats {
     pub frame_fx: [usize; 10],           // jpeg .. noise: events / effects applied
     pub bbox: Option<(i64, i64, i64, i64)>,
     pub flags: u32,
+    /// Low resolution: the block size used, 1 = full resolution.
+    pub res_block: usize,
 }
 
 /// The layout box the effects are placed in: the subject (alpha above 8/255, or any alpha if
@@ -108,22 +115,25 @@ impl Engine {
         Self::default()
     }
 
-    /// Earlier frames (k back) this frame will read, given `max_back` frames exist before it.
-    pub fn needed(&self, p: &Params, frame: i64, w: usize, h: usize, max_back: usize) -> Vec<usize> {
+    /// Earlier frames (k back) this frame will read, given `max_back` frames exist before it;
+    /// `keys` = the host's frame keys (zeros = none, every frame a mosh replays is needed).
+    pub fn needed(&self, p: &Params, frame: i64, w: usize, h: usize, max_back: usize,
+                  keys: &[u64; crate::sched::MAX_BACK + 1]) -> Vec<usize> {
         let c = Ctx::new(p.clone(), frame as f64 / p.fps, frame, (0, 0, w as i64, h as i64));
-        needed(&c, w, h, max_back)
+        needed(&c, w, h, max_back, keys, &self.cache)
     }
 
     /// Render frame `frame` of `cur` into `out` (same size) in 2-D, without plate or parts.
-    pub fn render(&self, p: &Params, frame: i64, cur: View, back: &[Option<View>], out: View) -> Stats {
+    pub fn render<B: Copy + Into<Src>>(&self, p: &Params, frame: i64, cur: View, back: &[Option<B>], out: View) -> Stats {
         self.render_scene(p, frame, cur, back, out, None, &Scene::default())
     }
 
     /// Render frame `frame` of `cur` into `out` (same size; may be `cur` itself). `back[k-1]` =
     /// the *source* frame k frames earlier (None if not available; those of another size are
-    /// ignored). `plate` = background, same size (the result is then the composite).
+    /// ignored; a `View`, or a `Src` such as an 8-bit straight frame). `plate` = background, same
+    /// size (the result is then the composite).
     #[allow(clippy::too_many_arguments)]
-    pub fn render_scene(&self, p: &Params, frame: i64, cur: View, back: &[Option<View>], out: View,
+    pub fn render_scene<B: Copy + Into<Src>>(&self, p: &Params, frame: i64, cur: View, back: &[Option<B>], out: View,
                         plate: Option<View>, sc: &Scene) -> Stats {
         let t0 = Instant::now();
         let prof = std::env::var_os("GLITCH_CORE_PROFILE").is_some();
@@ -140,7 +150,7 @@ impl Engine {
             cur
         };
         let plate = plate.filter(|v| v.same_shape(&cur));
-        let back: Vec<Option<View>> = back.iter().map(|b| b.filter(|v| v.same_shape(&cur))).collect();
+        let back: Vec<Option<Src>> = back.iter().map(|b| b.map(Into::into).filter(|v: &Src| v.same_shape(&cur))).collect();
         let (lb, cut_box) = boxes(&cur, 8.0 / 255.0);
         // before an appear / after a vanish the subject isn't there: as an empty frame
         let hidden = sc.reveal == Reveal::Hidden;
@@ -160,7 +170,8 @@ impl Engine {
             Some((a, b, c, d)) => (a.round() as i64, b.round() as i64, c.round() as i64, d.round() as i64),
             None => (x0, y0, x1, y1),
         };
-        let (gx, gy) = (((x1 - x0) as f64 * sc.box_grow).round() as i64, ((y1 - y0) as f64 * sc.box_grow).round() as i64);
+        let box_h = ((y1 - y0).max(2)) as f64;          // before growing: what low resolution is relative to
+        let (gx, gy) = (((x1 - x0) as f64 * sc.box_grow).round() as i64, ((y1 - y0) as f64 * sc.box_grow_y).round() as i64);
         let (x0, y0, x1, y1) = (x0 - gx, y0 - gy, x1 + gx, y1 + gy);
         let bbox = (x0, y0, x1.max(x0 + 2), y1.max(y0 + 2));
         stats.bbox = Some(bbox);
@@ -186,7 +197,12 @@ impl Engine {
         let c = Ctx::new(p.clone(), frame as f64 / p.fps, frame, bbox).with_space(space.clone());
 
         // time effects first, on the clean subject (glitch.py's order: echo, stutter, mosh)
-        let hist = Hist { cur, back: &back };
+        // while appearing / vanishing `cur` isn't this frame's source any more: no key for it
+        let mut keys = sc.frame_keys;
+        if matches!(sc.reveal, Reveal::Moving(..)) {
+            keys[0] = 0;
+        }
+        let hist = Hist { cur, back: &back, keys };
         let mut wrote = Rect::new(0, 0, 0, 0);
         if c.gain(ECHO) > 0.0 {
             stats.events[0] = echo(&c, &hist, &out, &mut wrote);
@@ -198,7 +214,28 @@ impl Engine {
             stats.events[2] = mosh(&c, &hist, &out, &self.cache, &mut wrote);
         }
         let mut cbox = cut_box.union(wrote);
+        // with a host key, remember this frame's matching image now: the next frames' moshes
+        // then need it only if it has dropped out of the cache (the host sends fewer frames)
+        if keys[0] != 0 && c.gain(MOSH) > 0.0 {
+            let id = crate::motion::frame_id(keys[0], None).unwrap();
+            crate::motion::feature_cached(&self.cache, id, Some(&Src::F32(cur)), crate::fx_time::mosh_scale(w, h));
+        }
         lap("copy, boxes, time effects");
+
+        // low resolution: the subject (and its time effects' trails) in blocks; the frame
+        // effects then draw at full resolution over it. The clean frame stays sharp, so parts
+        // kept clean stay sharp too.
+        stats.res_block = 1;
+        let blk = crate::lowres::block(&c, box_h);
+        let cut_box = if blk >= 2 {
+            let r = crate::lowres::pixelate(&out, cbox, blk);
+            stats.res_block = blk;
+            cbox = cbox.union(r);
+            lap("low resolution");
+            cut_box.union(r)
+        } else {
+            cut_box
+        };
 
         // the plate: everything from here on works on the composite, but only near the subject
         // (further out the spill mask puts the clean plate back anyway)
