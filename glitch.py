@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT  (Glitcher, https://github.com/RobinPeutlschmid/Glitcher)
 """
-Glitcher 1.2 - glitch.py: temporally coherent glitch for transparent PNG cutouts and image sequences,
+Glitcher - glitch.py: temporally coherent glitch for transparent PNG cutouts and image sequences,
 with an optional fake-3D mode in which the glitch reacts to the subject turning.
 
 Dependencies: numpy, Pillow      (pip install numpy pillow)

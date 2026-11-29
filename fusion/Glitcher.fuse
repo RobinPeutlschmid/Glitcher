@@ -1,5 +1,7 @@
 --[[
 Glitcher.fuse - the Glitcher node for Fusion (Resolve's Fusion page or Fusion Studio).
+Part of Glitcher (https://github.com/RobinPeutlschmid/Glitcher), open source under the MIT
+licence. SPDX-License-Identifier: MIT
 
 The pixels are processed by glitch_core (the native engine, engine/ in the Glitcher repo). This
 file only connects Fusion to it: it reads the controls, asks the engine which earlier frames it

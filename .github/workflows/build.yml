@@ -222,6 +222,8 @@ jobs:
           mkdir -p "$d"
           cp "target/release/${{ matrix.lib }}" ../fusion/Glitcher.fuse ../fusion/GlitcherProbe.fuse ../fusion/NOTES.md ../fusion/README.md "$d/"
           py="$(command -v python || command -v python3)"     # Windows: "python" (python3 there can be a Store stub)
+          # Glitcher's LICENSE and the licences of the Rust crates built into the library
+          "$py" ../tools/third_party_licenses.py --rust "$d"
           cd ../dist-fusion && "$py" -c "import shutil, sys; shutil.make_archive(sys.argv[1], 'zip', '.', sys.argv[1])" "Glitcher-Fusion-$VERSION-${{ matrix.name }}"
       - uses: actions/upload-artifact@v7
         with:

@@ -1,4 +1,7 @@
 --[[
+GlitcherProbe.fuse - part of Glitcher (https://github.com/RobinPeutlschmid/Glitcher), open source
+under the MIT licence. SPDX-License-Identifier: MIT
+
 GlitcherProbe.fuse - a test node, not the effect. It answers what the real Glitcher node needs:
 
   1. Does this Fusion / Resolve load a native library through LuaJIT's FFI?

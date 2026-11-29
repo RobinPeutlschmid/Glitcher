@@ -40,6 +40,21 @@ NumPy converting EXR frames in and out (~3 s a 4K frame).
   doesn't have (seen with the Python renderer writing EXR). Every pool - render, scan, the
   editor's previews - now starts fresh processes, as Windows and macOS always did.
 - The native EXR memory estimate follows: 0.85 GB + 120 bytes a pixel (was 190).
+### Open source: licence and notices
+- Glitcher is **MIT-licensed** (`LICENSE`); the README says so up front (badge, intro, a
+  *License* section with the main bundled components), and the files that get copied out on
+  their own (`glitch.py`, the Resolve plugin, both `.fuse` files) carry an
+  `SPDX-License-Identifier: MIT` line.
+- **Every download carries the third-party licences** its contents require: the app zips and
+  the Fusion zips get `THIRD_PARTY_LICENSES.txt` and a `licenses/` folder (plus Glitcher's
+  `LICENSE.txt`). `tools/third_party_licenses.py` collects them at build time from what was
+  really bundled - PyInstaller's file list matched to the installed packages, `cargo metadata`
+  for the engine's crates - so the list can't drift from the build. The smoke test checks they
+  are there and that every file the list names exists.
+- The app no longer bundles GNU readline (GPL), which Python's `readline` module pulled in on
+  Linux and macOS; nothing in Glitcher used it.
+
+### Engine and bindings
 - New C functions (ABI unchanged, struct layouts are the same; glitch.py checks for them and
   falls back to NumPy with an older library): `gc_planes_to_work`, `gc_work_to_planes`,
   `gc_unpremultiply_keep`; `gc_premultiply` also writes half float.

@@ -131,7 +131,10 @@ def main() -> int:
            "--hidden-import", "PIL._tkinter_finder",   # Pillow <-> Tk bridge, missed otherwise
            "--distpath", str(HERE / "dist"), "--workpath", str(HERE / "build"),
            "--specpath", str(HERE / "build"),
-           "--add-data", f"{plugin}{sep}resolve"]      # Glitcher --install-resolve copies it
+           "--add-data", f"{plugin}{sep}resolve",      # Glitcher --install-resolve copies it
+           # GNU readline (GPL) comes with Python's readline module on Linux / macOS; nothing in
+           # Glitcher uses a terminal prompt, and an MIT app shouldn't ship a GPL library
+           "--exclude-module", "readline"]
     if not args.no_engine:
         lib = engine_library(args.rebuild_engine)
         if lib is None:
@@ -183,6 +186,18 @@ def main() -> int:
     out = HERE / "dist" / (f"{NAME}.app" if sys.platform == "darwin" else
                            (f"{NAME}.exe" if args.onefile and os.name == "nt" else NAME))
     print(f"\nbuilt: {out}")
+    # licence notices: Glitcher's own (LICENSE) and every bundled component's, collected from
+    # what PyInstaller actually bundled (tools/third_party_licenses.py)
+    if out.is_dir():
+        notes = out / "Contents" / "Resources" if out.suffix == ".app" else out
+    else:                                         # --onefile: next to the executable, zipped with it
+        notes = HERE / "dist" / f"{NAME}-licenses"
+    sys.path.insert(0, str(HERE / "tools"))
+    import third_party_licenses
+    third_party_licenses.main([str(notes), "--pyinstaller", str(HERE / "build" / NAME)]
+                              + (["--no-rust"] if args.no_engine else []))
+    if not (HERE / "LICENSE").is_file():
+        print("note: no LICENSE file next to build_portable.py - the download won't carry Glitcher's own licence")
     if not args.no_zip and out.exists():
         tag = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux") + "-" + arch()
         if args.no_pose:
@@ -193,9 +208,17 @@ def main() -> int:
         if sys.platform == "darwin":          # ditto keeps the .app's symlinks and permissions
             z = str(HERE / "dist" / f"{NAME}-{version}-{tag}.zip")
             subprocess.check_call(["ditto", "-c", "-k", "--keepParent", str(out), z])
-        else:
+        elif out.is_dir():
             z = shutil.make_archive(str(HERE / "dist" / f"{NAME}-{version}-{tag}"), "zip",
                                     root_dir=out.parent, base_dir=out.name)
+        else:                                     # --onefile: the executable and its notices
+            import zipfile
+            z = str(HERE / "dist" / f"{NAME}-{version}-{tag}.zip")
+            with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.write(out, out.name)
+                for f in sorted(notes.rglob("*")):
+                    if f.is_file():
+                        zf.write(f, str(f.relative_to(notes.parent)))
         print(f"zipped: {z}")
     return 0
 

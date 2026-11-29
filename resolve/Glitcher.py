@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT  (Glitcher, https://github.com/RobinPeutlschmid/Glitcher)
 """Glitcher for DaVinci Resolve (Studio): Workspace > Scripts > Glitcher.
 
 Round trip for the clip under the playhead:

@@ -9,6 +9,7 @@ that built it. Not a pytest file: CI runs it after the build.
    processes, and the frames are bit-identical to the same render from the source code here:
    with the native engine (bundled unless --no-engine), and with the Python renderer.
 2. EXR output works (OpenEXR got bundled).
+   The third-party licence notices (and Glitcher's LICENSE) ship next to the app.
 3. --self-test: the editor window opens and its first preview renders.
 4. with --pose: --estimate-pose --check runs MediaPipe and finds the model inside the app,
    without downloading it.
@@ -62,6 +63,19 @@ def main() -> int:
         print(("PASS  " if ok else "FAIL  ") + what + "\n")
         if not ok:
             failures.append(what)
+
+    # the licence notices ship with the app (build_portable.py writes them next to the
+    # executable; in a macOS .app, in Contents/Resources)
+    home = exe.parent.parent / "Resources" if exe.parent.name == "MacOS" else exe.parent
+    notes = home / "THIRD_PARTY_LICENSES.txt"
+    text = notes.read_text(encoding="utf-8") if notes.is_file() else ""
+    want = ["numpy", "pillow", "Python "] + ([] if args.no_engine else ["rayon "]) + \
+        (["mediapipe"] if args.pose else [])
+    check(bool(text) and all(w in text for w in want) and (home / "licenses").is_dir()
+          and all((home / ln.strip()).is_file() for ln in text.splitlines() if ln.strip().startswith("licenses/")),
+          f"licence notices: {notes} lists {', '.join(w.strip() for w in want)} and every licence file it names exists")
+    check((home / "LICENSE.txt").is_file() or not (HERE.parent / "LICENSE").is_file(),
+          "Glitcher's own LICENSE ships as LICENSE.txt")
 
     work = Path(tempfile.mkdtemp(prefix="glitcher_smoke_"))
     frames = work / "frames"

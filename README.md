@@ -2,15 +2,18 @@
 
 [![build](https://github.com/RobinPeutlschmid/Glitcher/actions/workflows/build.yml/badge.svg)](https://github.com/RobinPeutlschmid/Glitcher/actions/workflows/build.yml)
 [![latest release](https://img.shields.io/github/v/release/RobinPeutlschmid/Glitcher)](https://github.com/RobinPeutlschmid/Glitcher/releases/latest)
+[![MIT license](https://img.shields.io/github/license/RobinPeutlschmid/Glitcher)](LICENSE)
 
-**"Digital hallucination" glitch for VFX: transparent cut-outs and image sequences in, temporally
-coherent, re-renderable glitch out.**
+**Free, open-source glitch and datamosh tool for VFX: "digital hallucination" effects on keyed
+people and image sequences, with a DaVinci Resolve plugin and a Fusion node.**
 
 Glitcher takes a keyed person (PNG with alpha, or EXR) and breaks them apart with JPEG rot,
 block shifts, slices, pixel sorting, smears, RGB splits, echoes, frame holds and datamosh. It
 does this in a way that holds up in a shot: the glitch is deterministic (same seed, same
 pixels), follows the subject, can turn with them in fake 3D, and can be timed to keyframes, to
-the subject's motion or to a soundtrack.
+the subject's motion or to a soundtrack. It runs as a standalone app (Windows, macOS, Linux),
+from the command line, inside DaVinci Resolve, and as a node in Fusion / Resolve's Fusion page.
+Glitcher is MIT-licensed: use it in personal and commercial work, change it, share it.
 
 <!-- Add a screenshot or GIF here, e.g.:  ![Glitcher editor](docs/screenshot.png) -->
 
@@ -224,6 +227,8 @@ estimator. `estimate_pose.py --check` tests whether pose estimation works on thi
 | `docs/TESTING.md` | how it's tested, measurements, known gaps |
 | `tools/memcheck.py` | memory over a long render, frame by frame |
 | `tools/gpu_bench.py` | profiles a render and benchmarks numpy / Numba / GPU versions of the hot spots |
+| `tools/third_party_licenses.py` | writes `THIRD_PARTY_LICENSES.txt` and `licenses/` into each download (run by the builds) |
+| `LICENSE` | the MIT licence |
 | `ci/release_notes.py` | release helper used by CI |
 | `.github/workflows/build.yml` | tests, builds and releases on GitHub Actions |
 | `CHANGELOG.md` | what changed in each version |
@@ -298,3 +303,28 @@ Pose estimation uses Google's [MediaPipe](https://github.com/google-ai-edge/medi
 Landmarker. Audio decoding and playback use [miniaudio](https://github.com/irmen/pyminiaudio).
 EXR support comes from the [OpenEXR](https://github.com/AcademySoftwareFoundation/openexr)
 Python bindings. The compiled kernels use [Numba](https://numba.pydata.org/).
+
+## License
+
+Glitcher is open source under the [MIT License](LICENSE): you may use it for anything,
+including commercial work, change it and pass it on, as long as the copyright and licence
+notice stay with it. It comes without warranty. What you render with it is yours; the licence
+covers the software, not your frames.
+
+The downloads also contain other people's open-source software, each under its own licence.
+Every app and Fusion zip carries `THIRD_PARTY_LICENSES.txt` and a `licenses/` folder with
+their full texts, collected at build time from what was actually bundled
+(`tools/third_party_licenses.py`). The main ones:
+
+| Component | Licence | In |
+|---|---|---|
+| [NumPy](https://numpy.org) | BSD-3-Clause (+ bundled parts under 0BSD, MIT, Zlib, CC0) | app |
+| [Pillow](https://python-pillow.github.io) | MIT-CMU | app |
+| [OpenEXR](https://openexr.com) | BSD-3-Clause | app |
+| [MediaPipe](https://github.com/google-ai-edge/mediapipe) and its pose model | Apache-2.0 | app (pose builds) |
+| [Numba](https://numba.pydata.org) / llvmlite | BSD-2-Clause, Apache-2.0 with LLVM exception | app |
+| [miniaudio](https://github.com/irmen/pyminiaudio) | MIT | app |
+| [Python](https://www.python.org), Tcl/Tk | PSF-2.0, TCL (BSD-style) | app |
+| [rayon](https://github.com/rayon-rs/rayon), [png](https://github.com/image-rs/image-png) and their dependencies | MIT / Apache-2.0 (some also Zlib, 0BSD) | engine library: app and Fusion zips |
+
+Running from source installs these yourself, under the same licences.

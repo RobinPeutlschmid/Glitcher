@@ -261,3 +261,9 @@ Measured at 3840x2160 on 2 cores, a figure filling the frame's height, intensity
 Most of it scales with cores, so a 16-thread machine should be several times faster (not
 measured). Set the environment variable `GLITCH_CORE_PROFILE=1` before starting Resolve to get
 a per-stage breakdown on stderr.
+
+## License
+
+The node, the probe and `glitch_core` are part of Glitcher, open source under the MIT licence
+(`LICENSE` in the repository). The Fusion zips carry `THIRD_PARTY_LICENSES.txt` and a `licenses/`
+folder for the Rust crates built into the library.

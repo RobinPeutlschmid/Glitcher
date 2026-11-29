@@ -372,6 +372,11 @@ arrays to the old one (checked on the 4K shot, values above 255 and negative alp
 4K EXR, 20 frames, one process, 2 cores, against 2.3.1's source: strong time effects 92.6 s /
 1.22 GB -> 14.8 s / 0.78 GB, heaviest 127 s / 2.20 GB -> 25 s / 1.54 GB; 99.995 % of the
 pixels bit-identical, 0.00006 % differ by more than 0.5 / 255 (mosh motion picks).
+`tests/test_licenses.py`: the engine's crates (rayon, png, crossbeam ...) are listed with their
+licence files and Glitcher itself isn't; a stand-in PyInstaller file list that bundled NumPy and
+Pillow gets exactly those (not packages installed but not bundled); a missing file list is an
+error. `smoke_frozen.py` checks the built app carries the notices and every licence file they
+name; on this Linux build: 37 components, no readline.
 `test_numba.py::test_whole_render_identical[exr-float]` found the Linux fork hang (it timed out
 at 600 s); with spawned workers it passes.
 
