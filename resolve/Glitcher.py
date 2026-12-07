@@ -27,7 +27,7 @@ import tempfile
 import time
 import zlib
 
-PLUGIN_VERSION = "2.3.2"
+PLUGIN_VERSION = "2.5.0"
 CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".glitcher_resolve.json")
 IMG_EXTS = (".exr", ".png", ".tif", ".tiff")
 TRACK_NAME = "Glitcher"

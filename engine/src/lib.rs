@@ -62,7 +62,7 @@ pub extern "C" fn gc_now_ms() -> f64 {
 }
 
 /// Version of the structs below: a host built against another layout gets an error, not junk.
-pub const GC_ABI: u32 = 11;
+pub const GC_ABI: u32 = 13;
 
 /// The look: same meaning and ranges as glitch.py's options.
 #[repr(C)]
@@ -136,7 +136,17 @@ pub struct GcParams {
                                 // unique to the frame's pixels (0 = unknown): the mosh's motion
                                 // is then cached by them and gc_needed asks for fewer frames.
                                 // NULL = none (frames are told apart by their content)
+    // ---- ABI 12, widened in ABI 13
+    pub mosh: [f64; 9],    // the datamosh's own controls: length (x, 0.25..4), coverage (chance of
+                           // the whole body, 0..1), smear (x, 0..4), melt (0..1), codec blocks
+                           // (0..1), repeat (passes per step, 1..8), under (live frame under the
+                           // smear, 0..1), trail (chance a block sits a pass out, 0..1), spread
+                           // (even bursts instead of Poisson clumping, 0..1);
+                           // [1, 0.25, 1, 0, 0, 1, 1, 0, 0] = its look before them
 }
+
+/// GcParams.mosh's defaults.
+pub const DEFAULT_MOSH: [f64; 9] = [1.0, 0.25, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0];
 
 /// The host's frame keys, or zeros.
 ///
@@ -165,7 +175,7 @@ impl Default for GcParams {
                    vanish: std::ptr::null(), trans_len: 1.0, follow: 0.0, motion: 0.0,
                    reveal_set: 0, reveal_idx: 0, reveal_set_q: 0.0, landmarks: std::ptr::null(),
                    box_grow_y: 0.0, res_lines: 0.0, res_drops: 0.0, scales: [1.0; 13],
-                   frame_keys: std::ptr::null() }
+                   frame_keys: std::ptr::null(), mosh: DEFAULT_MOSH }
     }
 }
 
@@ -262,7 +272,8 @@ fn params(p: &GcParams) -> Option<Params> {
     }
     Some(Params { seed: p.seed, intensity: p.intensity, fps: p.fps, tempo: p.tempo, density: p.density,
                   bursts: p.bursts, boost: p.boost, gains: p.gains, tint: p.tint, quality: p.quality,
-                  bleed: p.bleed, res_lines: p.res_lines, drops: p.res_drops, scales: p.scales }.sane())
+                  bleed: p.bleed, res_lines: p.res_lines, drops: p.res_drops, scales: p.scales,
+                  mosh: crate::sched::Mosh::from_array(p.mosh) }.sane())
 }
 
 /// The look at `frame`: the params with that frame's hit applied. A malformed hit list is

@@ -380,6 +380,65 @@ name; on this Linux build: 37 components, no readline.
 `test_numba.py::test_whole_render_identical[exr-float]` found the Linux fork hang (it timed out
 at 600 s); with spawned workers it passes.
 
+### 2.4.0: datamosh controls
+
+Engine (`fx_time::tests`): with length, whole body and smear changed (melt and blocks off) the
+mosh still equals the literal replay of glitch.py, pixel for pixel; whole body 0 never and 1
+always takes the whole box, the default 0.25 in 25 % ± 8 % of events; the hold is 16, 20 and
+24 frames at length 1, 1.25 and 4; length 2 keeps 2.0 ± 0.25 times as many events alive; late in
+an event a melt of 0.6 leaves the output within 35 % of the live frame's difference; the codec
+look changes the output and makes `needed` ask for frame 1. `detmath::hash_matches_glitch_py`.
+`tests/test_mosh.py`, both renderers: the defaults (none given, `{}`, the defaults spelled out)
+give identical pixels; length 3 + whole body + smear 2 change > 1.3 × as many pixels; blocks and
+melt change the output; length stretches the same events (same keys and starts, 1.75-2.25 × the
+screen time); option and `--mosh` validation; the editor passes only values that differ, nothing
+with the effect off or from a pre-2.4 preset; the native binding's `mosh` field.
+`test_sensitivity.py`: `--mosh` changes the output. Fusion mock: the Datamosh defaults, length
+2.5 draws > 1.5 × the mosh events, codec blocks and melt change the output.
+Looked at on a 720p moving figure (both renderers): codec blocks give tiles, residue ghosts
+(the eyes doubled) and colour patches; the first version drew the colour drift per block, which
+looked like confetti - it now comes in patches of 4 × 4 macroblocks.
+
+## 2.5.0 — a datamosh that melts and trails
+
+`test_mosh.py` (both renderers unless noted):
+- **The defaults are still 2.4, bit for bit.** `repeat=1, under=1, trail=0, spread=0` leaves
+  every pixel of a 2.4 render alone, over several seeds and frames. This holds by construction,
+  not by luck: one pass through the replay loop, a `scale(o, 1.0)` that is an exact f32 identity,
+  and a margin multiplied by 1.
+- **Each new key changes the picture** (`repeat`, `trail`, `under`), counted in changed pixels.
+- **`repeat` is not `smear`.** `repeat=3` and `smear=3` never produce an identical frame. Both
+  drag further, but a repeat pass re-samples the field where the last one landed, so it
+  compounds along curved motion and ladders the blocks; scaling a vector once cannot.
+- **The trail accumulates instead of flickering.** A trailing mosh must change *less* between
+  consecutive frames than a non-trailing one. This is the regression guard for the bug that the
+  first version shipped with: the per-block hold draw was keyed to a counter inside one frame's
+  replay, and because the look-back grows by one frame every frame, the same physical motion
+  step got a different draw each time and every block re-rolled. On a real 720x480 shot that
+  measured 1.58 × the source footage's own frame-to-frame change (it strobed); keyed to the
+  step's absolute id it measures 0.5-1.0 × (it flows).
+- **`spread` removes the long holes.** Worst gap over a 20 s clip, across six seeds, is strictly
+  shorter with `spread=1` than with the Poisson default. Measured on the scheduler, not pixels.
+- **The native binding's layout**: nine doubles in `GcParams.mosh`, ABI 13 declared by
+  `glitch_native` and matching `glitch.MOSH_KEYS`.
+
+`test_sensitivity.py`: `--mosh` carries the new keys. Fusion mock: the four new defaults, each
+of Repeat / Live frame under smear / Trail changes the picture, and Spread changes the number
+of events drawn over the clip.
+
+**Speed.** 60 frames of a 720x480 keyed shot at `cover=1,len=4,repeat=6,trail=0.9,spread=1`,
+`-j 1`: the engine 3.9 s (64 ms/frame), glitch.py 2 m 23 s (2.4 s/frame) — 37 ×. The engine
+traces each pixel back through the steps instead of materialising a buffer per pass, and
+precomputes the trail's hold map per block per pass rather than hashing it per pixel per pass
+(which would be lag × repeat hashes for every pixel of the band, up to 144 at these settings).
+glitch.py's trail path cannot use the Numba replay kernel, which warps in place and so cannot
+see the old pixels; that is why the reference renderer is the slow one here.
+
+Looked at on Robin's 391-frame keyed walk shot and on synthetic figures: the ladder reads on
+the torso and arms, the melt builds over a burst instead of popping, and the bursts land across
+the whole clip. What the clip itself cannot give, no setting adds — that shot has almost no
+lateral motion, and `smear` 1→4 barely changes it (jitter 0.54→0.66 × source).
+
 ## What is still not covered
 
 - **Real Resolve:** only through the contract once a recording exists (above). The panel's

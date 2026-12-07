@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "glitch_core"
-version = "2.3.2"
+version = "2.5.0"
 dependencies = [
  "png",
  "rayon",

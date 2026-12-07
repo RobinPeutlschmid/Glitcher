@@ -30,6 +30,7 @@ build: the node checks this and says so in the Console otherwise.
 | Timing and layout | Shot frames, **Layout box** (Automatic / This frame's subject / Whole shot / Follow the subject), Follow smoothing, Box grow X / Y, **Motion-reactive**, Rescan shot, **Hits**, Hit strength, Hit length, **Add hit here**, **Remove hit here**, **Appear at**, **Vanish at**, Appear / vanish length, **Appear here**, **Vanish here**, **Remove here** |
 | Effects | a strength per effect (1 default, 0 off, up to 3; the wave warp starts at 0), Tint amount, JPEG quality, **Low res**, **Resolution drops** |
 | Effect sizes | a size per effect (1 default, 0.25-4 on the slider, 0.1-8 typed); none for Tint and Mosh |
+| Datamosh | **Length**, **Whole body**, **Smear**, **Melt**, **Codec blocks**, **Repeat**, **Live frame under smear**, **Trail**, **Spread bursts over clip** (see *Datamosh*) |
 | 3D | **3D mode**, Yaw / Pitch / Roll (degrees; animatable), Lock to the turn, Camera distance, Volume depth, Tilted planes, **Pose file** (from `estimate_pose.py`), Pose smoothing, ignore the file's pitch / roll, unwrap yaw |
 | Body parts | **Landmarks file** (`<pose>_landmarks.csv`), *Glitch only* these parts (none ticked = everywhere), *Keep clean* these, *Per effect* (`mosh=head; jpeg=torso+arms`), edge softness |
 | Plate | Spill onto the plate |
@@ -119,6 +120,26 @@ band changes little, because the band already covers the moving body, so it has 
 either. Sizes are in layout-box terms like everything else, except the JPEG blocks, scanlines
 and grain, which are in pixels of the frame (as in a real codec or display), so a half-size
 viewer shows those relatively coarser.
+
+## Datamosh
+
+The mosh's strength (how many events) is under **Effects → Mosh**; the **Datamosh** group shapes
+each one. At the defaults (1, 0.25, 1, 0, 0, 1, 1, 0, 0) it looks exactly as it did before 2.4.
+
+| Control | Default | What it does |
+|---|---|---|
+| Length | 1 (0.25-4) | Events live this many times longer, and the hold reaches back 16 × this frames (24 at most: the node fetches no further). Past 24 frames the held frame slides along, so a long mosh keeps dragging a picture from about a second ago. |
+| Whole body | 0.25 | The chance an event takes the whole layout box instead of a band across it. |
+| Smear | 1 (0-4) | Multiplies how far each step drags the pixels. 0 freezes the held frame in place; 2-3 tears it apart quickly. |
+| Melt | 0 | The last share of an event's life in which it refreshes back to the live picture block by block (like a decoder's intra refresh), instead of the hard cut of a new keyframe. 1 = it melts away over its whole life. |
+| Codec blocks | 0 | The look of real broken video, per 16 px macroblock (at 1920 px; in proportion at other sizes): that share of blocks are dragged as rigid tiles with sharp edges, the live frame's moving edges (what the motion doesn't explain) are printed over the smear, and patches of colour drift further the longer the hold. It reads the previous frame too. |
+| Repeat (P-frames per step) | 1 (1-8) | Applies each step's motion that many times instead of once — "doubling P-frames". Not the same as Smear: Smear scales a vector and jumps once, while every repeat pass re-samples the field where the last one landed, so the drag compounds along curved motion and block content repeats into the laddered ridges a codec makes. The only control that really buys distance when the shot itself barely moves. |
+| Live frame under smear | 1 | How much of the live frame shows under the smear. 1 is the old behaviour, where motion-search gaps on the silhouette fall back to the real body; 0 lets the held frame replace the picture, as a decoder with no keyframe would. Only bites on a keyed subject — where the smear is opaque there is nothing underneath to hide. On a keyed figure 0 also opens those gaps into real holes, so back it off unless the subject is meant to come apart. |
+| Trail (blocks hold, melt) | 0 | The chance a macroblock sits out each replay pass. The ones that stay behind keep showing the subject where it used to be, so it melts along its motion and drags a streak rather than jumping as one piece. The choice is per block and all-or-nothing, like a decoder's copy-or-leave — blending instead would average the block edges into a smudge. Higher values make the mosh move *slower* than the footage. |
+| Spread bursts over clip | 0 | Lays the bursts evenly over the clip. The per-second event count is otherwise a Poisson draw, which clumps: at the mosh's rate it leaves 45% of seconds empty and the empty ones run together, so multi-second holes are normal. At 1 the count walks the rate instead — same bursts, same lengths and strengths, no long gaps. |
+
+Longer and more frequent moshes need more of the earlier frames, so a long Length makes the
+first render of a frame slower; the motion is cached, so scrubbing back is fast.
 
 ## Low resolution
 

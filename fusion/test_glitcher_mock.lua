@@ -579,3 +579,70 @@ values.SizeBlocks = 1
 for e, v in pairs(saved) do values["Gain" .. e] = v end
 values.Intensity, values.Bursts = 0.5, 0.5
 print("mock run OK: effect sizes")
+
+-- 2.4: the datamosh's own controls; the defaults are the old look, length / coverage / smear
+-- give more of it, the codec look and the melt change it
+assert(defaults.MoshLength == 1 and defaults.MoshCover == 0.25 and defaults.MoshSmear == 1
+       and defaults.MoshMelt == 0 and defaults.MoshBlocks == 0, "datamosh defaults")
+-- 2.5: repeat / under / trail / spread default to the 2.4 look as well
+assert(defaults.MoshRepeat == 1 and defaults.MoshUnder == 1 and defaults.MoshTrail == 0
+       and defaults.MoshSpread == 0, "datamosh 2.5 defaults")
+for _, e in ipairs({ "Jpeg", "Blocks", "Slices", "Wave", "Sort", "Smear", "Split", "Tint", "Scanlines",
+                     "Noise", "Echo", "Stutter", "Mosh" }) do saved[e] = values["Gain" .. e]; values["Gain" .. e] = 0 end
+values.GainMosh, values.Intensity, values.Bursts = 3, 1, 0
+values.DebugLog = 1
+local function moshes()                                -- mosh events drawn over the clip
+    local n = 0
+    for t = 2, 58 do n = n + tonumber(logline(t):match(" mosh=(%d+)")) end
+    return n
+end
+local frames = { 20, 26, 32, 38, 44, 50, 56 }
+local plain = moshes()
+values.MoshLength = 2.5
+local longer = moshes()
+assert(longer > plain * 1.5, ("length 2.5: %d mosh frames, %d by default"):format(longer, plain))
+values.DebugLog = 0
+local function outputs(t)
+    Process({ Time = t, IsPreCalc = function() return false end })
+    local o, s = results[t], {}
+    for i = 0, 4 * W * H - 1, 7 do s[#s + 1] = o:get(i) end
+    return s
+end
+local function differs(a, b)
+    for i = 1, #a do if math.abs(a[i] - b[i]) > 1e-4 then return true end end
+    return false
+end
+local seen_blocks, seen_melt = false, false
+for _, t in ipairs(frames) do
+    values.MoshBlocks, values.MoshMelt = 0, 0
+    local a = outputs(t)
+    values.MoshBlocks = 1
+    seen_blocks = seen_blocks or differs(a, outputs(t))
+    values.MoshBlocks, values.MoshMelt = 0, 1
+    seen_melt = seen_melt or differs(a, outputs(t))
+end
+assert(seen_blocks and seen_melt, "codec blocks / melt changed nothing")
+-- 2.5: each new control reaches the engine and changes the picture
+values.MoshCover = 1
+for _, key in ipairs({ "MoshRepeat", "MoshUnder", "MoshTrail" }) do
+    local base, seen = nil, false
+    for _, t in ipairs(frames) do
+        values[key] = ({ MoshRepeat = 1, MoshUnder = 1, MoshTrail = 0 })[key]
+        base = outputs(t)
+        values[key] = ({ MoshRepeat = 6, MoshUnder = 0, MoshTrail = 0.8 })[key]
+        seen = seen or differs(base, outputs(t))
+    end
+    values[key] = ({ MoshRepeat = 1, MoshUnder = 1, MoshTrail = 0 })[key]
+    assert(seen, key .. " changed nothing")
+end
+-- spread moves events in time rather than changing one frame, so count them over the clip
+values.DebugLog = 1
+local clumped = moshes()
+values.MoshSpread = 1
+local spread_n = moshes()
+values.MoshSpread, values.DebugLog = 0, 0
+assert(spread_n ~= clumped, ("spread changed nothing: %d vs %d"):format(spread_n, clumped))
+values.MoshLength, values.MoshCover, values.MoshSmear, values.MoshMelt, values.MoshBlocks = 1, 0.25, 1, 0, 0
+for e, v in pairs(saved) do values["Gain" .. e] = v end
+values.Intensity, values.Bursts = 0.5, 0.5
+print("mock run OK: datamosh controls")

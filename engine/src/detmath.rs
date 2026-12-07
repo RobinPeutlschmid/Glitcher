@@ -131,6 +131,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hash_matches_glitch_py() {
+        // glitch.py's _hash_u is this hash in numpy (the mosh's per-block draws): same keys,
+        // same values
+        assert_eq!(unit(hash(&[1, 2, 3])), 0.6575716684485763);
+        assert_eq!(unit(hash(&[7, 13, 4, 2, 71, 10, 5])), 0.5160681292735777);
+    }
+
+    #[test]
     fn exp_matches_the_library_closely() {
         for i in -2000..=200 {
             let x = i as f64 * 0.05;

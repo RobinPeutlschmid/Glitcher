@@ -29,7 +29,7 @@ HERE = Path(__file__).resolve().parent
 EFFECTS = ["jpeg", "blocks", "slices", "wave", "sort", "smear", "split", "tint", "scanlines",
            "noise", "echo", "stutter", "mosh"]
 MAX_BACK = 24
-ABI = 11
+ABI = 13
 PARTS = ("face", "head", "torso", "arms", "hands", "legs", "feet")
 
 
@@ -59,7 +59,9 @@ class GcParams(C.Structure):
                 # ABI 10: per effect sizes
                 ("scales", C.c_double * 13),
                 # ABI 11: keys naming this frame and the 24 before it (motion cached by them)
-                ("frame_keys", C.POINTER(C.c_uint64))]
+                ("frame_keys", C.POINTER(C.c_uint64)),
+                ("mosh", C.c_double * 9)]                  # ABI 13: len, cover, smear, melt, blocks,
+#                                            repeat, under, trail, spread
 
 
 class GcImage(C.Structure):
@@ -200,8 +202,9 @@ class Engine:
                no_pose_roll=False, track_offset=0.0, landmarks_path=None, only=(), protect=(), targets=None,
                feather=1.0, spill=0.05, overlay=False, layout=None, box_grow=0.0, hits="", hit_len=0.5,
                appear="", vanish="", trans_len=1.0, reveal=None, landmarks=None, lowres=0.0, drops=0.0,
-               scales=None, frame_keys=None):
-        """box_grow: a number (both axes) or (x, y). Gains not given are the defaults (1; the wave 0)."""
+               scales=None, frame_keys=None, mosh=None):
+        """box_grow: a number (both axes) or (x, y). Gains not given are the defaults (1; the wave 0).
+        mosh: {key: value} for any of glitch.MOSH_KEYS (the datamosh's own controls)."""
         g = [DEFAULT_GAINS.get(fx, 1.0) for fx in EFFECTS]
         for k, v in (gains or {}).items():
             g[EFFECTS.index(k)] = float(v)
@@ -223,6 +226,7 @@ class Engine:
         for k, v in (scales or {}).items():
             sz[EFFECTS.index(k)] = float(v)
         p.scales = (C.c_double * 13)(*sz)
+        p.mosh = (C.c_double * 9)(*_mosh(mosh))
         if frame_keys is not None and any(frame_keys):
             keys = (C.c_uint64 * (MAX_BACK + 1))(*[int(k) & 0xFFFFFFFFFFFFFFFF for k in frame_keys])
             p._keys = keys                                # kept alive with the params
@@ -397,6 +401,20 @@ def work_to_exr_planes(work: np.ndarray, flags: int, dtype, src=None, raw=None, 
     return outs
 
 
+MOSH_KEYS = ("len", "cover", "smear", "melt", "blocks",       # glitch.MOSH_KEYS
+             "repeat", "under", "trail", "spread")
+MOSH_DEFAULTS = (1.0, 0.25, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
+
+
+def _mosh(d) -> tuple:
+    """The datamosh options {key: value} (any subset) -> GcParams.mosh's nine values."""
+    d = dict(d or {})
+    bad = set(d) - set(MOSH_KEYS)
+    if bad:
+        raise ValueError(f"unknown mosh option(s): {sorted(bad)}; valid: {', '.join(MOSH_KEYS)}")
+    return tuple(float(d.get(k, v)) for k, v in zip(MOSH_KEYS, MOSH_DEFAULTS, strict=True))
+
+
 def _xy(v) -> tuple[float, float]:
     """A number (both axes) or an (x, y) pair -> (x, y), as glitch.pad_xy."""
     if isinstance(v, (tuple, list, np.ndarray)):
@@ -529,7 +547,7 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
            cam_dist: float = 3.0, depth: float = 0.35, pitch=None, roll=None, tilt: float = 0.25, gains=None,
            boost: float = 0.0, history=None, history_key=None, reveal=None, landmarks=None, only=(), protect=(),
            targets=None, feather: float = 1.0, plate=None, spill: float = 0.05, grow=0.0, lowres: float = 0.0,
-           drops: float = 0.0, scales=None, matte: bool = False):
+           drops: float = 0.0, scales=None, mosh=None, matte: bool = False):
     """glitch.glitch() rendered by the native engine: same arguments, same frame types in and out
     (PIL image -> PIL image, float32 0..255 straight array -> float32 array), same layout box,
     3D angles, reveals, body parts and plate. The look is the engine's (its own random events,
@@ -572,7 +590,7 @@ def glitch(img, t: float = 0.0, *, seed=None, intensity: float = 0.5, fps: float
                    pitch=float(pitch or 0.0), roll=float(roll or 0.0), lock=lock, cam_dist=cam_dist or 3.0,
                    depth=depth, tilt=tilt, only=only or (), protect=protect or (),
                    targets={fx: v for fx, v in (targets or {}).items()}, feather=feather, spill=spill,
-                   layout=lay, box_grow=grow, lowres=lowres, drops=drops, scales=scales,
+                   layout=lay, box_grow=grow, lowres=lowres, drops=drops, scales=scales, mosh=mosh,
                    reveal=reveal if reveal is not None else ("visible",), landmarks=lm)
     if history is not None and getattr(history, "plates", None):
         # glitch.py's comp mode hands earlier frames already on their plates; the engine runs

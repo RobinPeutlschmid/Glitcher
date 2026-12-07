@@ -191,7 +191,7 @@ from __future__ import annotations
 import argparse
 import copy
 
-__version__ = "2.3.2"
+__version__ = "2.5.0"
 APP_NAME = "Glitcher"
 PROJECT_URL = "https://github.com/RobinPeutlschmid/Glitcher"   # downloads: PROJECT_URL + "/releases/latest"
 import glob as _glob
@@ -222,6 +222,58 @@ TIME_FX = ("echo", "stutter", "mosh")
 MAX_BACK = 24                      # deepest look-back in frames
 FX_ID = {n: i + 1 for i, n in enumerate(EFFECT_ORDER)}
 FX_ID["drops"] = 14                # resolution drops: events of their own, not one of the effects
+# The datamosh's own controls (2.4); the defaults are its look before they existed.
+#   len    event lives and the longest hold (16 frames x len, up to MAX_BACK) multiplied
+#   cover  chance an event covers the whole layout box rather than a band
+#   smear  how far each step drags the pixels (motion vectors x smear)
+#   melt   last share of an event's life spent refreshing back to the live picture block by
+#          block, instead of the hard cut
+#   blocks codec look: rigid macroblock tiles, the live frame's motion residue printed over the
+#          smear, colour drifting per block
+# 2.5 adds the three a real P-frame datamosh needs (their defaults are the 2.4 look, bit for bit):
+#   repeat each step's motion field applied this many times instead of once ("doubling P-frames").
+#          Unlike smear, which scales a vector and jumps once, this re-samples the field at each
+#          new position, so the drag compounds along curved motion and block content repeats -
+#          the laddered ridges a decoder makes. Costs only trace work: no extra frames, no extra
+#          motion search.
+#   under  how much of the live frame shows under the smear. 1 = the 2.4 look (the real body
+#          stays readable through motion-search gaps); 0 = a true mosh, the held frame replaces
+#          the picture and nothing survives underneath. Only bites on a keyed subject: where the
+#          smear is opaque there is nothing underneath to hide.
+#   trail  chance a macroblock sits out each replay pass. 0 = the 2.4 look, a pure backward
+#          warp: every block follows the motion every step, so the picture is displaced but
+#          leaves nothing behind and the whole thing jumps as one. Above 0 some blocks stay
+#          where they are and go on showing the subject where it used to be, so it melts along
+#          its motion and drags a streak behind it. The choice is per block and all-or-nothing,
+#          the way a decoder either copies a macroblock or leaves it alone - blending the two
+#          instead would average the block edges away into a smudge.
+# For the whole picture to mosh (opaque footage, as a decoder does it) use cover=1: the subject
+# box is then the whole frame, and it is self-limiting anyway - still areas have no motion, so
+# replaying them changes nothing.
+#   spread how evenly the bursts are laid over the clip. 0 = the 2.4 scheduling, a Poisson draw
+#          per second, which clumps: at the mosh's rate it leaves 45% of seconds empty and the
+#          empty ones run together (6 s holes are normal). 1 = the same bursts, same lengths and
+#          strengths, but spaced evenly so the whole clip is covered.
+MOSH_KEYS = ("len", "cover", "smear", "melt", "blocks", "repeat", "under", "trail", "spread")
+MOSH_DEFAULTS = {"len": 1.0, "cover": 0.25, "smear": 1.0, "melt": 0.0, "blocks": 0.0,
+                 "repeat": 1.0, "under": 1.0, "trail": 0.0, "spread": 0.0}
+MOSH_RANGES = {"len": (0.25, 4.0), "cover": (0.0, 1.0), "smear": (0.0, 4.0), "melt": (0.0, 1.0),
+               "blocks": (0.0, 1.0), "repeat": (1.0, 8.0), "under": (0.0, 1.0),
+               "trail": (0.0, 1.0), "spread": (0.0, 1.0)}
+
+
+def mosh_options(d: dict | None) -> tuple:
+    """{key: value} (any subset of MOSH_KEYS) -> the full tuple in MOSH_KEYS order, clamped."""
+    d = dict(d or {})
+    bad = set(d) - set(MOSH_KEYS)
+    if bad:
+        raise ValueError(f"unknown mosh option(s): {sorted(bad)}; valid: {', '.join(MOSH_KEYS)}")
+    out = []
+    for k in MOSH_KEYS:
+        v = float(d.get(k, MOSH_DEFAULTS[k]))
+        lo, hi = MOSH_RANGES[k]
+        out.append(float(np.clip(v, lo, hi)) if math.isfinite(v) else MOSH_DEFAULTS[k])
+    return tuple(out)
 # Effects that are off unless asked for (--gain wave=1, or ticked in the editor): the wave
 # warp since 2.1. Everything else starts at strength 1.
 OFF_BY_DEFAULT = ("wave",)
@@ -427,6 +479,8 @@ class Params:
     res: float = 0.0           # low resolution: the layout box drawn this many px tall, 0 = full
     drops: float = 0.0         # resolution drops: 0 = none, 1 = base rate, up to 3
     scales: tuple = ()         # ((effect, size), ...); 1 = default, see Ctx.scale
+    # MOSH_KEYS: len, cover, smear, melt, blocks, repeat, under, trail, spread
+    mosh: tuple = (1.0, 0.25, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0)
 
 
 def _ss(x: float, a: float, b: float) -> float:
@@ -464,10 +518,18 @@ def _activity(p: Params, t: float) -> float:
 
 
 @lru_cache(maxsize=16384)
-def _bucket(seed: int, fx: int, k: int, rate: float, lo: float, hi: float):
+def _bucket(seed: int, fx: int, k: int, rate: float, lo: float, hi: float, spread: float = 0.0):
     rng = np.random.default_rng((seed, fx, k))
+    n = int(rng.poisson(rate))
+    if spread > 0 and _u(seed, fx, k, 61) < spread:
+        # Poisson is what makes bursts clump: at 0.8 events/s it leaves 45% of seconds empty
+        # and the empty ones run together. This count walks the rate instead, so 0.8/s means
+        # an event in four seconds out of five, evenly - still random in placement, length and
+        # strength, just no long holes. The draw is its own stream so turning spread up does
+        # not reshuffle the events it keeps.
+        n = int(math.floor((k + 1) * rate)) - int(math.floor(k * rate))
     out = []
-    for j in range(int(rng.poisson(rate))):
+    for j in range(n):
         start = k + float(rng.random())
         life = float(rng.uniform(lo, hi))
         thr = float(rng.random())
@@ -588,6 +650,8 @@ class Ctx:
         p = self.p
         rate, lo, hi = _SCHED[fx]
         lo, hi, rate = lo / p.tempo, hi / p.tempo, rate * p.density
+        if fx == "mosh":                    # longer moshes: the same events, living longer
+            lo, hi = lo * p.mosh[0], hi * p.mosh[0]
         if self.space is not None and fx not in TIME_FX and fx != "drops":
             rate *= _PLANE_BOOST
         # strength (gain): more AND bigger. Count changes through nested sets, so dragging a
@@ -599,10 +663,12 @@ class Ctx:
         streams = [(FX_ID[fx], rate, gf if gf < 1.0 else None)]
         if gf > 1.0:
             streams.append((FX_ID[fx] + 100, rate * 2.0, min(1.0, (gf - 1.0) / 2.0)))
+        # the mosh can ask for its bursts to be spread evenly over the clip instead of clumping
+        spr = p.mosh[8] if fx == "mosh" else 0.0
         t, out = self.t, []
         for fid, rt, keep in streams:
             for k in range(max(0, int(t - hi)), int(t) + 1):
-                for j, start, life, thr, P in _bucket(p.seed, fid, k, rt, lo, hi):
+                for j, start, life, thr, P in _bucket(p.seed, fid, k, rt, lo, hi, spr):
                     if start <= t < start + life:
                         if keep is not None and _u(p.seed, fid, k, j, 60) >= keep:
                             continue
@@ -1665,11 +1731,90 @@ def _motion(hist: _History, k: int, s: int):
     return res
 
 
+def _mosh_mb(h: int, w: int) -> int:
+    """The codec look's macroblock: 16 px at 1920, in proportion at other sizes (8 at least)."""
+    return max(8, int(math.floor(max(h, w) / 120 + 0.5)))
+
+
+def _mosh_hold(c: Ctx) -> int:
+    """The longest hold in frames: 16 x the length, up to the deepest look-back."""
+    return min(MAX_BACK, max(1, int(math.floor(16 * c.p.mosh[0] + 0.5))))
+
+
+_H_G, _H_L = np.uint64(0x9E3779B97F4A7C15), np.uint64(0xD6E8FEB86659FD93)
+_H_M1, _H_M2 = np.uint64(0xBF58476D1CE4E5B9), np.uint64(0x94D049BB133111EB)
+
+
+def _hash_u(*keys):
+    """Uniforms [0, 1) from integer keys (scalars or arrays, broadcast): the engine's hash
+    (detmath::hash + unit), so both renderers draw the same per-block values for an event key."""
+    with np.errstate(over="ignore"):
+        h = np.uint64(0x9E3779B97F4A7C15) ^ (np.uint64(len(keys)) * _H_L)
+        for k in keys:
+            z = h ^ (np.asarray(k).astype(np.uint64) * _H_G)
+            z = (z ^ (z >> np.uint64(30))) * _H_M1
+            z = (z ^ (z >> np.uint64(27))) * _H_M2
+            h = z ^ (z >> np.uint64(31))
+    return (h >> np.uint64(11)).astype(np.float64) * (1.0 / (1 << 53))
+
+
+def _cell_noise(key, ch, BX, BY):
+    """Smooth noise over cells of 4 x 4 macroblocks (bilinear between per-cell uniforms),
+    sampled at macroblocks (BX, BY): the mosh's colour-drift patches (the engine's cell_noise)."""
+    cx, cy = BX // 4, BY // 4
+    fx, fy = (BX % 4) / 4.0, (BY % 4) / 4.0
+    v = lambda x, y: _hash_u(*key, ch, x, y)               # noqa: E731
+    top = v(cx, cy) + (v(cx + 1, cy) - v(cx, cy)) * fx
+    bot = v(cx, cy + 1) + (v(cx + 1, cy + 1) - v(cx, cy + 1)) * fx
+    return top + (bot - top) * fy
+
+
+def _pm(x):
+    """Straight 0..255 RGBA -> premultiplied float32 (colour x alpha / 255, alpha kept 0..255)."""
+    x = x.astype(np.float32)
+    x[..., :3] *= x[..., 3:4] / 255.0
+    return x
+
+
+def _trail_hold(key, sid: int, r: int, t: float, BI, BJ):
+    """Which macroblocks sit out the replay step `sid` (pass `r` of it): a hard per-block draw,
+    not a blend. A decoder either copies a macroblock to its new place or leaves it alone, and
+    it is that all-or-nothing choice that keeps the edges crisp - averaging the two smooths the
+    blocks into mush. The blocks left behind go on showing the subject where it used to be.
+
+    `sid` is the step's *absolute* identity (the source frame its motion ends on), never a
+    counter within this frame's replay: a mosh re-derives the whole smear every frame off a
+    growing look-back, so a per-frame counter would hand the same physical step a different
+    draw on every frame and the blocks would flicker instead of accumulating. Keyed this way,
+    frame n+1 is frame n's smear plus one more step, which is what makes it flow."""
+    return _hash_u(*key, 80 + r, sid, BJ, BI) < t
+
+
+def _fade_a(img, u: float):
+    """`img` with its alpha scaled by u (1 = untouched, 0 = fully transparent): how much of the
+    live frame is left to show under a mosh's smear."""
+    if u >= 1.0:
+        return img
+    out = img.copy()
+    if u <= 0.0:
+        out[..., 3] = 0
+    elif img.dtype == np.uint8:
+        out[..., 3] = np.clip(img[..., 3] * u + 0.5, 0, 255).astype(np.uint8)
+    else:
+        out[..., 3] = img[..., 3] * u
+    return out
+
+
 def fx_mosh(a, c: Ctx):
     """Datamosh: inside a band the picture stops refreshing - the frame from when the event began
     is dragged along by every later frame's block motion (P-frames without their I-frame), so
     colour and silhouette smear with the movement; it sits over the live frame. Ends with a hard
-    cut, like a new keyframe."""
+    cut, like a new keyframe - or, with melt, refreshes back block by block.
+
+    The codec look (mosh blocks > 0), per macroblock: some move as rigid tiles (traced from their
+    centre, so their edges stay sharp), the live frame's motion residue (what the last step's
+    motion doesn't explain: the moving edges) is printed over the smear, and colour drifts
+    further the longer the hold."""
     if c.hist is None:
         return a
     evs = c.events2d("mosh")
@@ -1677,44 +1822,155 @@ def fx_mosh(a, c: Ctx):
         return a
     h, w = a.shape[:2]
     s = max(1, int(round(max(h, w) / 384)))
+    _len, cover, smear, melt, blocks, repeat, under, trail, _spread = c.p.mosh
+    rep = max(1, int(round(repeat)))
+    tr = float(trail)
     out = a
     for ev in evs:
         if ev.g < 0.3:
             continue
         P = ev.P
-        lag = c.hist.depth(c.hist.back(min(c.fi - c.start_frame(ev), 16)))
+        lag = c.hist.depth(c.hist.back(min(c.fi - c.start_frame(ev), _mosh_hold(c))))
         if lag < 1:
             continue
-        ya, yb, xa, xb = _band(c, ev, 0.35, 0.25, 0.15, 0.7, a)
+        ya, yb, xa, xb = _band(c, ev, 0.35, cover, 0.15, 0.7, a)
         if yb - ya < 2 or xb - xa < 2:
             continue
         gain = 1.0 + 1.5 * c.p.intensity * (P[6] - 0.6) / 0.4 if P[6] > 0.6 else 1.0   # 'bloom'
-        m = int(min(lag, 8) * _MR * s * gain) + 2
+        gain *= smear
+        # repeated passes drag the pixels that much further, so the replay area has to reach
+        # that much further out or the trace reads clamped edge pixels and streaks
+        m = int(min(lag, 8) * _MR * s * gain * rep) + 2
         cy0, cy1, cx0, cx1 = max(0, ya - m), min(h, yb + m), max(0, xa - m), min(w, xb + m)
-        base = np.array(c.hist.get(lag), order="C")          # a writable copy
+        held = c.hist.get(lag)
+        base = np.array(held, order="C")                     # a writable copy
         Y = np.arange(cy0, cy1)
         X = np.arange(cx0, cx1)
         F = _fast() if base.dtype in (np.uint8, np.float32) and base.shape[2] == 4 else False
         tmp = np.empty((cy1 - cy0, cx1 - cx0, 4), base.dtype) if F else None
+        if tr > 0:                                           # the trail's macroblock grid
+            mbt = _mosh_mb(h, w)
+            ekey = tuple(int(v) for v in ev.key)
+            BI, BJ = (Y // mbt)[:, None], (X // mbt)[None, :]
         for k in range(lag - 1, -1, -1):                     # replay motion up to the current frame
             vy, vx, bs = _motion(c.hist, k, s)
-            if F and vy.dtype == np.int32 and vx.dtype == np.int32:
-                F.replay(base, _c(vy), _c(vx), int(bs), int(cy0), int(cy1), int(cx0), int(cx1),
-                         float(gain), int(h), int(w), tmp)
-                continue
-            iy = np.clip(Y // bs, 0, vy.shape[0] - 1)
-            ix = np.clip(X // bs, 0, vy.shape[1] - 1)
-            dy = np.round(vy[iy][:, ix] * gain).astype(np.int64)
-            dx = np.round(vx[iy][:, ix] * gain).astype(np.int64)
-            sy = np.clip(Y[:, None] + dy, 0, h - 1)
-            sx = np.clip(X[None, :] + dx, 0, w - 1)
-            base[cy0:cy1, cx0:cx1] = base[sy, sx]
+            sid = int(c.fi - k)                              # this step's absolute identity
+            # `rep` > 1 applies the same field again ("doubling P-frames"): each pass re-samples
+            # it where the last pass landed, so the drag compounds and block content repeats
+            for r in range(rep):
+                # the compiled kernel warps in place; a trail needs the old pixels as well, so
+                # that path stays on numpy (slower, but only when trail is asked for)
+                if F and tr <= 0 and vy.dtype == np.int32 and vx.dtype == np.int32:
+                    F.replay(base, _c(vy), _c(vx), int(bs), int(cy0), int(cy1), int(cx0), int(cx1),
+                             float(gain), int(h), int(w), tmp)
+                    continue
+                iy = np.clip(Y // bs, 0, vy.shape[0] - 1)
+                ix = np.clip(X // bs, 0, vy.shape[1] - 1)
+                dy = np.round(vy[iy][:, ix] * gain).astype(np.int64)
+                dx = np.round(vx[iy][:, ix] * gain).astype(np.int64)
+                sy = np.clip(Y[:, None] + dy, 0, h - 1)
+                sx = np.clip(X[None, :] + dx, 0, w - 1)
+                px = base[sy, sx]                        # fancy indexing: already a new array
+                if tr > 0:
+                    hold = _trail_hold(ekey, sid, r, tr, BI, BJ)
+                    px = np.where(hold[..., None], base[cy0:cy1, cx0:cx1], px)
+                base[cy0:cy1, cx0:cx1] = px
         if out is a:
             out = a.copy()
-        # over the live frame: smeared colour on top, gaps (motion-search misses on the
-        # silhouette) show the current body instead of punching see-through holes
-        out[ya:yb, xa:xb] = _under(base[ya:yb, xa:xb], out[ya:yb, xa:xb])
+        if blocks <= 0 and melt <= 0:
+            # over the live frame: smeared colour on top, gaps (motion-search misses on the
+            # silhouette) show the current body instead of punching see-through holes.
+            # under < 1 fades that safety net out; at 0 the held frame simply replaces the
+            # picture, the way a decoder with no keyframe has nothing else to draw.
+            live = out[ya:yb, xa:xb]
+            out[ya:yb, xa:xb] = _under(base[ya:yb, xa:xb], _fade_a(live, under))
+            continue
+        out[ya:yb, xa:xb] = _mosh_codec(c, ev, held, base, out[ya:yb, xa:xb], (ya, yb, xa, xb),
+                                        (cy0, cy1, cx0, cx1), lag, gain, s)
     return out
+
+
+def _mosh_codec(c: Ctx, ev, held, base, live, region, area, lag: int, gain: float, s: int):
+    """The mosh's codec look and melt over one region (see fx_mosh): the smear (`base`, replayed),
+    rigid macroblock tiles from `held`, the motion residue and colour drift, the melt back to
+    `live`. Returns the region's new pixels, the dtype of `live`."""
+    h, w = held.shape[:2]
+    _len, _cover, _smear, melt, blocks, _repeat, under, _trail, _spread = c.p.mosh
+    ya, yb, xa, xb = region
+    cy0, cy1, cx0, cx1 = area
+    mb = _mosh_mb(h, w)
+    by0, bx0 = ya // mb, xa // mb
+    nby, nbx = (yb - 1) // mb - by0 + 1, (xb - 1) // mb - bx0 + 1
+    BY, BX = np.meshgrid(np.arange(by0, by0 + nby), np.arange(bx0, bx0 + nbx), indexing="ij")
+    key = tuple(int(v) for v in ev.key)
+    bu = lambda ch: _hash_u(*key, ch, BX, BY)              # noqa: E731
+    Y, X = np.arange(ya, yb), np.arange(xa, xb)
+    bi = (Y // mb - by0)[:, None]                          # each pixel's macroblock
+    bj = (X // mb - bx0)[None, :]
+    sm = base[ya:yb, xa:xb]
+    if blocks > 0:
+        # rigid tiles: the block's centre traced back through the steps (newest first, stopping
+        # where it leaves the replay area, like the replay), its whole block read at that offset
+        rigid = bu(71) < blocks
+        if rigid.any():
+            cy = np.minimum(BY * mb + mb // 2, h - 1).astype(np.int64)
+            cx = np.minimum(BX * mb + mb // 2, w - 1).astype(np.int64)
+            sy, sx = cy.copy(), cx.copy()
+            alive = np.ones(cy.shape, bool)
+            for k in range(lag):
+                alive &= (sy >= cy0) & (sy < cy1) & (sx >= cx0) & (sx < cx1)
+                vy, vx, bs = _motion(c.hist, k, s)
+                if vy.size == 0:
+                    continue
+                iy = np.clip(sy // bs, 0, vy.shape[0] - 1)
+                ix = np.clip(sx // bs, 0, vy.shape[1] - 1)
+                ny = np.clip(sy + np.round(vy[iy, ix] * gain).astype(np.int64), 0, h - 1)
+                nx = np.clip(sx + np.round(vx[iy, ix] * gain).astype(np.int64), 0, w - 1)
+                sy, sx = np.where(alive, ny, sy), np.where(alive, nx, sx)
+            dy, dx = (sy - cy)[bi, bj], (sx - cx)[bi, bj]
+            ry = np.clip(Y[:, None] + dy, 0, h - 1)
+            rx = np.clip(X[None, :] + dx, 0, w - 1)
+            sm = np.where(rigid[bi, bj][..., None], held[ry, rx], sm)
+    S, L = _pm(sm), _pm(live)
+    sa = S[..., 3:4] / 255.0
+    # premultiplied, so scaling all four channels is a clean coverage fade. Only the underlay
+    # fades - the melt still refreshes back to the real live frame, which is its whole point.
+    U = L if under >= 1.0 else L * np.float32(under)
+    V = S + U * (1.0 - sa)                                  # the smear over the live frame
+    if blocks > 0:
+        prev = c.hist.get(1)
+        if prev is not None:
+            # residue: this frame minus the previous one moved by the last step's motion
+            # (unscaled - what a decoder adds back), where the smear is
+            vy, vx, bs = _motion(c.hist, 0, s)
+            if vy.size:
+                iy = np.clip(Y // bs, 0, vy.shape[0] - 1)
+                ix = np.clip(X // bs, 0, vy.shape[1] - 1)
+                qy = np.clip(Y[:, None] + vy[iy][:, ix], 0, h - 1)
+                qx = np.clip(X[None, :] + vx[iy][:, ix], 0, w - 1)
+                res = _pm(c.hist.get(0)[ya:yb, xa:xb]) - _pm(prev[qy, qx])
+                V += np.float32(blocks) * sa * res
+        # patches of colour gone wrong, block-quantised: smooth noise over cells of 4 x 4
+        # macroblocks, so neighbouring blocks drift alike (not confetti)
+        drift = blocks * 0.3 * min(1.0, lag / 8)
+        cn = lambda ch: _cell_noise(key, ch, BX, BY)      # noqa: E731
+        t = np.clip((cn(74) - 0.55) / 0.25, 0, 1)
+        gate = t * t * (3 - 2 * t)
+        ka, kb = 2 * cn(72) - 1, 2 * cn(73) - 1
+        dc = np.stack([ka, -0.5 * (ka + kb), kb], -1) * (drift * 255.0) * gate[..., None]
+        V[..., :3] += dc[bi, bj].astype(np.float32) * sa
+    V[..., :3] = np.maximum(V[..., :3], 0)
+    V[..., 3] = np.clip(V[..., 3], 0, 255)
+    if melt > 0 and ev.u > 1 - melt:
+        q = (ev.u - (1 - melt)) / melt
+        t = np.clip((q * 1.35 - bu(75)) / 0.35, 0, 1)
+        lw = (t * t * (3 - 2 * t)).astype(np.float32)[bi, bj][..., None]
+        V += (L - V) * lw
+    a_ = V[..., 3:4]
+    rgb = np.where(a_ > 0, V[..., :3] * 255.0 / np.maximum(a_, 1e-6), 0)
+    if live.dtype == np.uint8:
+        return np.dstack([np.clip(rgb + 0.5, 0, 255), np.clip(a_ + 0.5, 0, 255)]).astype(np.uint8)
+    return np.dstack([rgb, a_]).astype(np.float32)
 
 
 _FX = {"jpeg": fx_jpeg, "blocks": fx_blocks, "slices": fx_slices, "wave": fx_wave,
@@ -2656,7 +2912,7 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
            boost: float = 0.0, history=None, history_key=None, reveal=None, landmarks=None,
            only=(), protect=(), targets=None, feather: float = 1.0, plate=None,
            spill: float = 0.05, grow=0.0, lowres: float = 0.0, drops: float = 0.0,
-           scales: dict | None = None):
+           scales: dict | None = None, mosh: dict | None = None):
     """Return a glitched RGBA copy of `img` as it looks at time `t` (seconds).
 
     `img` is a PIL image (processed in 8 bit, returns a PIL image) or a float32 numpy array of
@@ -2678,6 +2934,15 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
     how big each effect draws - blocks, strips, bands, streaks, the RGB offset, the scanline
     spacing and thickness, echo's and stutter's bands; the JPEG blocks become 8 x n px and the
     grain n px (n = the size rounded). tint and mosh have no size.
+    mosh = the datamosh's own controls, {key: value} for any of MOSH_KEYS: len (x the event
+    length and the longest hold, 0.25..4), cover (chance of the whole body, 0..1, 0.25), smear
+    (x how far pixels are dragged, 0..4), melt (0..1: end by refreshing back block by block),
+    blocks (0..1: codec look - rigid macroblocks, motion residue, colour drift), repeat (1..8:
+    each step's motion applied that many times, doubling P-frames), under (0..1, 1: how much of
+    the live frame shows under the smear; 0 replaces it, keyed subjects only), trail (0..1, 0:
+    how much of the pixels already there each replay pass keeps, so the subject melts along its
+    motion and leaves a streak instead of jumping), spread (0..1, 0: lay the bursts evenly over
+    the clip instead of the default Poisson clumping, which leaves multi-second holes).
     3D mode (on when yaw, pitch or roll is given): yaw/pitch/roll in degrees, see Space3D |
     lock = share of the subject's turn (yaw) the glitch volume follows (1 glued, 0 ignores) |
     cam_dist = camera distance in box heights (perspective strength) | depth = half-thickness
@@ -2715,7 +2980,8 @@ def glitch(img, t: float = 0.0, *, seed: int | None = None, intensity: float = 0
                boost=float(np.clip(boost, 0, 1)), res=max(0.0, float(lowres or 0.0)),
                drops=float(np.clip(drops or 0.0, 0, 3)),
                scales=tuple(sorted((k, float(np.clip(float(v), 0.1, 8.0))) for k, v in (scales or {}).items()
-                                   if float(v) != 1.0)))
+                                   if float(v) != 1.0)),
+               mosh=mosh_options(mosh))
     bad = {k for k, _ in p.scales} - set(EFFECT_ORDER)
     if bad:
         raise ValueError(f"unknown effect(s) in scales: {sorted(bad)}; valid: {EFFECT_ORDER}")
@@ -3678,6 +3944,22 @@ def build_parser(parser_class=argparse.ArgumentParser) -> argparse.ArgumentParse
                          "bigger blocks, strips, wave bands, sorted columns, streaks, RGB offset, "
                          "scanline spacing; JPEG blocks of 8 x S px, grain of S px; the time "
                          "effects' bands (echo, stutter). tint and mosh have no size")
+    ap.add_argument("--mosh", default="", metavar="KEY=V,...",
+                    help="the datamosh's own controls, e.g. len=2,cover=0.6,smear=1.5,melt=0.5,blocks=0.7: "
+                         "len = event length and longest hold x (0.25..4, 1), cover = chance it "
+                         "takes the whole body instead of a band (0..1, 0.25), smear = how far "
+                         "pixels are dragged x (0..4, 1), melt = end by refreshing back block by "
+                         "block instead of a hard cut (0..1 of its life, 0), blocks = codec look: "
+                         "rigid macroblocks, motion residue, colour drift (0..1, 0), repeat = "
+                         "apply each step's motion this many times, doubling P-frames (1..8, 1), "
+                         "under = how much of the live frame shows under the smear, 0 = it is "
+                         "replaced (0..1, 1, keyed subjects only), trail = how much each replay "
+                         "pass keeps of the pixels already there, so the subject melts along its "
+                         "motion and leaves a streak instead of just jumping (0..1, 0), spread = "
+                         "lay the bursts evenly over the clip instead of the default Poisson "
+                         "clumping, which leaves multi-second holes (0..1, 0). A melting mosh "
+                         "across the whole clip: --gain mosh=1 "
+                         "--mosh cover=1,len=4,repeat=6,trail=0.9,spread=1")
     ap.add_argument("--trim", action="store_true", help="crop to visible pixels (single frame only)")
     ap.add_argument("--range", metavar="FIRST-LAST",
                     help="render only these frame numbers, planned with the whole sequence: layout and "
@@ -3804,6 +4086,24 @@ def parse_scales(text: str) -> dict:
             raise PlanError(f"--scale: {k!r} has no size; effects with one: {','.join(SIZED)}")
         if not 0.1 <= v <= 8:
             raise PlanError(f"--scale: size must be 0.1..8 ({part})")
+        out[k] = v
+    return out
+
+
+def parse_mosh(text: str) -> dict:
+    """'len=2,blocks=0.7' -> {'len': 2.0, 'blocks': 0.7} (see MOSH_KEYS / MOSH_RANGES)"""
+    out = {}
+    for part in filter(None, (t.strip() for t in (text or "").split(","))):
+        try:
+            k, v = part.split("=")
+            k, v = k.strip(), float(v)
+        except ValueError:
+            raise PlanError(f"--mosh: expected key=value, got {part!r}") from None
+        if k not in MOSH_KEYS:
+            raise PlanError(f"--mosh: unknown {k!r}; keys: {','.join(MOSH_KEYS)}")
+        lo, hi = MOSH_RANGES[k]
+        if not (math.isfinite(v) and lo <= v <= hi):
+            raise PlanError(f"--mosh: {k} must be {lo:g}..{hi:g} ({part})")
         out[k] = v
     return out
 
@@ -3979,7 +4279,8 @@ def plan_render(args, notes: list | None = None, scan_cache: dict | None = None,
               density=args.density, bursts=args.bursts, pad=args.pad, tint=args.tint,
               skip=tuple(skip), bleed=args.bleed, quality=args.jpeg_quality, trim=args.trim,
               lock=args.lock, depth=args.depth, tilt=args.tilt, gains=gains, grow=args.grow,
-              lowres=args.lowres, drops=args.drops, scales=parse_scales(args.scale))
+              lowres=args.lowres, drops=args.drops, scales=parse_scales(args.scale),
+              mosh=parse_mosh(args.mosh))
     angs = []
     for _, _, fr in items:
         if not is3d:

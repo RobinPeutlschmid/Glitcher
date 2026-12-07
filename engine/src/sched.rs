@@ -67,13 +67,77 @@ pub struct Params {
     pub res_lines: f64,  // low resolution: the layout box drawn this many pixels tall, 0 = full
     pub drops: f64,      // resolution drops: 0 = none, 1 = the base rate, up to 3
     pub scales: [f64; 13], // per effect: size multiplier (1 = default), see Ctx::scale
+    pub mosh: Mosh,      // the datamosh's own controls
+}
+
+/// The datamosh's own controls (2.4). The defaults are its look before they existed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mosh {
+    /// Event lives and the longest hold (16 frames x this, up to MAX_BACK) are multiplied by it.
+    pub len: f64,
+    /// Chance that an event covers the whole layout box rather than a band (0..1).
+    pub cover: f64,
+    /// How far each step drags the pixels: the motion vectors are multiplied by it (0..4).
+    pub smear: f64,
+    /// The last share of an event's life (0..1) in which it refreshes back to the live picture
+    /// block by block, instead of ending with a hard cut.
+    pub melt: f64,
+    /// Codec look (0..1): macroblocks moving as rigid tiles, the live frame's motion residue
+    /// printed over the smear, colour drifting per block.
+    pub blocks: f64,
+    /// How many times each step's motion field is applied instead of once (1..8): "doubling
+    /// P-frames". Unlike `smear`, which scales a vector and jumps once, each pass re-samples
+    /// the field where the last one landed, so the drag compounds along curved motion and
+    /// block content repeats - the laddered ridges a decoder makes.
+    pub repeat: f64,
+    /// How much of the live frame shows under the smear (0..1, 1 = the 2.4 look). Only bites
+    /// on a keyed subject: where the smear is opaque there is nothing underneath to hide.
+    pub under: f64,
+    /// Chance a macroblock sits out each replay pass (0..1). The ones that stay behind go on
+    /// showing the subject where it used to be, so it melts along its motion and drags a
+    /// streak instead of jumping as one piece.
+    pub trail: f64,
+    /// How evenly the bursts are laid over the clip (0..1). 0 = a Poisson count per second,
+    /// which clumps and leaves multi-second holes; 1 = the same bursts, spaced evenly.
+    pub spread: f64,
+}
+
+impl Default for Mosh {
+    fn default() -> Self {
+        Mosh { len: 1.0, cover: 0.25, smear: 1.0, melt: 0.0, blocks: 0.0,
+               repeat: 1.0, under: 1.0, trail: 0.0, spread: 0.0 }
+    }
+}
+
+impl Mosh {
+    /// The order of GcParams.mosh and glitch.py's MOSH_KEYS:
+    /// (len, cover, smear, melt, blocks, repeat, under, trail, spread).
+    pub fn from_array(a: [f64; 9]) -> Mosh {
+        Mosh { len: a[0], cover: a[1], smear: a[2], melt: a[3], blocks: a[4],
+               repeat: a[5], under: a[6], trail: a[7], spread: a[8] }
+    }
+
+    fn sane(self) -> Mosh {
+        let d = Mosh::default();
+        let f = |v: f64, d: f64, lo: f64, hi: f64| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Mosh { len: f(self.len, d.len, 0.25, 4.0), cover: f(self.cover, d.cover, 0.0, 1.0),
+               smear: f(self.smear, d.smear, 0.0, 4.0), melt: f(self.melt, d.melt, 0.0, 1.0),
+               blocks: f(self.blocks, d.blocks, 0.0, 1.0), repeat: f(self.repeat, d.repeat, 1.0, 8.0),
+               under: f(self.under, d.under, 0.0, 1.0), trail: f(self.trail, d.trail, 0.0, 1.0),
+               spread: f(self.spread, d.spread, 0.0, 1.0) }
+    }
+
+    /// `repeat` as the integer number of passes, the way glitch.py rounds it.
+    pub fn passes(self) -> usize {
+        ((self.repeat + 0.5).floor() as i64).clamp(1, 8) as usize
+    }
 }
 
 impl Default for Params {
     fn default() -> Self {
         Params { seed: 0, intensity: 0.5, fps: 25.0, tempo: 1.0, density: 1.0, bursts: 0.5, boost: 0.0,
                  gains: [1.0; 13], tint: 0.0, quality: 0, bleed: -1, res_lines: 0.0, drops: 0.0,
-                 scales: [1.0; 13] }
+                 scales: [1.0; 13], mosh: Mosh::default() }
     }
 }
 
@@ -97,6 +161,7 @@ impl Params {
         for g in self.gains.iter_mut() {
             *g = f(*g, 1.0).max(0.0);
         }
+        self.mosh = self.mosh.sane();
         self
     }
 }
@@ -349,7 +414,11 @@ impl Ctx {
     fn events_raw(&self, fx: usize) -> Vec<Ev> {
         let p = &self.p;
         let (rate, lo, hi) = schedule(fx);
-        let (lo, hi, mut rate) = (lo / p.tempo, hi / p.tempo, rate * p.density);
+        let (mut lo, mut hi, mut rate) = (lo / p.tempo, hi / p.tempo, rate * p.density);
+        if fx == MOSH {
+            // longer moshes: the same events (same random draws), living longer
+            (lo, hi) = (lo * p.mosh.len, hi * p.mosh.len);
+        }
         if self.space.is_some() && fx < ECHO {
             rate *= PLANE_BOOST;
         }
@@ -367,7 +436,15 @@ impl Ctx {
             let k0 = ((t - hi).floor() as i64).max(0);
             for k in k0..=(t.floor() as i64) {
                 let mut s = Stream::new(&[seed, sid, k as u64]);
-                let n = s.poisson(rt);
+                let mut n = s.poisson(rt);
+                if fx == MOSH && p.mosh.spread > 0.0
+                    && u(&[seed, sid, k as u64, 61]) < p.mosh.spread {
+                    // Poisson is what makes bursts clump: at the mosh's rate it leaves 45% of
+                    // seconds empty and the empty ones run together. This count walks the rate
+                    // instead, so 0.8/s means an event in four seconds out of five, evenly.
+                    // Its own draw stream, so raising spread does not reshuffle what it keeps.
+                    n = (((k + 1) as f64 * rt).floor() - (k as f64 * rt).floor()).max(0.0) as u32;
+                }
                 for j in 0..n as u64 {
                     let start = k as f64 + s.next_f64();
                     let life = lo + (hi - lo) * s.next_f64();

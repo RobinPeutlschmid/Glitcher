@@ -24,3 +24,6 @@ gpu_bench_result.json
 # Rust build output (engine/)
 engine/target/
 compare_native.png
+
+# reference clips, screenshots and contact sheets used while matching a look (working material)
+claudeCOMM/

@@ -32,6 +32,20 @@ Glitcher is MIT-licensed: use it in personal and commercial work, change it, sha
   tick it (or `--gain wave=1`). Each also has a **size** (the × box next to it, `--scale
   blocks=2,scanlines=3`): bigger blocks, tears, wave bands, sorted columns, smears, RGB offset,
   scanline spacing, JPEG macroblocks (8 × n px), grain (n px), echo and freeze areas.
+- **Datamosh, as much as you want.** Its own controls (*Datamosh* section, `--mosh
+  len=2,cover=0.8,smear=1.5,melt=0.5,blocks=0.7`): **Length** (events last longer and hold up to
+  24 frames), **Whole body** (how often it takes the whole subject instead of a band), **Smear**
+  (how far pixels are dragged), **Melt** (instead of the hard cut, it refreshes back to the live
+  picture block by block) and **Codec blocks** (macroblocks dragged as rigid tiles, the live
+  frame's moving edges printed over the smear, patches of colour drifting the longer it holds).
+  Since 2.5, the four that make it behave like a real decoder losing its keyframe: **Repeat**
+  (apply each step's motion several times — "doubling P-frames" — so the drag compounds and
+  blocks ladder, which plain Smear cannot do), **Trail** (macroblocks sit passes out and go on
+  showing the subject where it used to be, so it melts along its motion instead of jumping),
+  **Live frame under smear** (at 0 the held frame replaces the picture, with nothing of the real
+  body showing through) and **Spread** (lay the bursts evenly over the clip — the scheduler's
+  Poisson draw otherwise leaves multi-second holes).
+  At their defaults it looks exactly as before.
 - **Low resolution.** Draw the person as if they were only so many pixels tall (*Low res*,
   `--lowres 64`), steadily, and/or in short **resolution drops** (`--drops 1`) that snap to a
   much coarser grid and back. The glitch effects still draw sharp on top; parts kept clean stay
@@ -124,7 +138,7 @@ once with [Rust](https://rustup.rs) installed:
 
 ```bash
 cd engine && cargo build --release && cd ..
-python glitch_gui.py --engine-check   # "native (glitch_core 2.3.2)" = the app renders with it
+python glitch_gui.py --engine-check   # "native (glitch_core 2.5.0)" = the app renders with it
 ```
 
 Without it everything still works on the Python renderer above, ~2-3x slower. The two
@@ -202,6 +216,13 @@ python glitch.py shots/sh010/ -o out/ --audio track.mp3 --audio-start 12.5 --aud
 
 # materialise at frame 0 over 1.5 s, vanish at 220; composite over the clean plate
 python glitch.py shots/sh010/ -o out/ --appear 0:1.5 --vanish 220 --plate plates/sh010/
+
+# heavy datamosh: long, whole-body, codec-blocky moshes that melt away instead of cutting
+python glitch.py shots/sh010/ -o out/ --gain mosh=3 --mosh len=2.5,cover=0.8,blocks=0.7,melt=0.5
+
+# a decoder-style mosh: the subject melts along its motion and drags a trail, bursts spread
+# evenly over the whole clip instead of clumping
+python glitch.py shots/sh010/ -o out/ --seed 7 --gain mosh=1     --mosh cover=1,len=4,repeat=6,trail=0.9,spread=1
 
 # also write the glitch matte (out/glitch_pass/, same file names) for the comp
 python glitch.py shots/sh010/ -o out/ -s 7 --glitch-pass
@@ -287,13 +308,13 @@ a dependency did. Update them deliberately and let CI confirm.
 3. Tag the release and push the tag:
 
    ```bash
-   git tag v2.3.2
-   git push origin v2.3.2
+   git tag v2.5.0
+   git push origin v2.5.0
    ```
 
    `engine/Cargo.toml` and `resolve/Glitcher.py` carry the same version; the tests check both.
 
-CI then publishes the **Glitcher 2.3.2** release on the [Releases page](https://github.com/RobinPeutlschmid/Glitcher/releases) with the app zips, the Fusion zips, `SHA256SUMS.txt`, and
+CI then publishes the **Glitcher 2.5.0** release on the [Releases page](https://github.com/RobinPeutlschmid/Glitcher/releases) with the app zips, the Fusion zips, `SHA256SUMS.txt`, and
 that CHANGELOG entry as the release notes. A tag that doesn't match `__version__` fails in
 seconds, before anything is built.
 

@@ -4,6 +4,68 @@ Version numbers: MAJOR.MINOR.PATCH. The version lives in one place, `__version__
 the GUI title, `--version` of every tool, saved presets and the portable build's zip name read it
 from there.
 
+## 2.5.0 — 2026-12-07
+
+Datamosh that melts and trails instead of jumping — matching how a decoder actually behaves
+when it loses its keyframe. Four new `--mosh` keys, all defaulting to 2.4's look bit for bit.
+
+- `repeat` (1..8) — apply each step's motion field that many times instead of once, the
+  "doubling P-frames" trick. Unlike `smear`, which scales a vector and jumps once, every pass
+  re-samples the field where the last one landed, so the drag compounds along curved motion and
+  block content repeats into the laddered ridges a codec makes. Costs only trace work: no extra
+  frames fetched and no extra motion search.
+- `trail` (0..1) — chance a macroblock sits out a replay pass. The blocks left behind go on
+  showing the subject where it used to be, so it melts along its motion and drags a streak.
+  The draw is per block and all-or-nothing, like a decoder's copy-or-leave decision; blending
+  the two instead averages the block edges into a smudge. It is keyed to the motion step's
+  absolute identity, never to a counter inside one frame's replay — a mosh re-derives its whole
+  smear every frame off a growing look-back, so a per-frame counter hands the same physical step
+  a different draw each frame and the blocks flicker instead of accumulating.
+- `under` (0..1, 1 = old) — how much of the live frame shows under the smear. At 0 the held
+  frame replaces the picture, the way a decoder with no keyframe has nothing else to draw. Only
+  bites on a keyed subject: where the smear is opaque there is nothing underneath to hide. On a
+  keyed figure it also opens the motion-search gaps into real holes, so it wants a low value
+  rather than 0 unless the subject is meant to come apart.
+- `spread` (0..1) — lay the bursts evenly over the clip. The scheduler's per-second Poisson draw
+  clumps by construction: at the mosh's 0.8/s it leaves 45% of seconds empty and the empty ones
+  run together, so multi-second holes are normal. At 1 the count walks the rate instead — same
+  bursts, same lengths and strengths, no long gaps.
+
+Both renderers and the Fusion node. C ABI 13 (`GcParams.mosh` is nine doubles; the node's cdef
+types are renamed `GcParams13`/`GcStats13` because LuaJIT cannot redefine a type in a running
+Fusion). Measured on a 720x480 keyed shot at `repeat=6,trail=0.9`: the engine renders
+64 ms/frame against glitch.py's 2.4 s/frame, because it traces each pixel back through the steps
+rather than materialising a buffer per pass, and precomputes the trail's hold map per block
+instead of hashing it per pixel per pass.
+
+## 2.4.0 — 2026-12-03
+
+### Much more datamosh
+The datamosh gets its own controls: the *Datamosh* section in the editor, the **Datamosh**
+group in the Fusion node, `--mosh key=value,...` on the command line, `mosh={...}` in
+`glitch()`. At their defaults it looks exactly as before (tested bit for bit, both renderers).
+
+- **Length** (`len`, 0.25-4): events live that many times longer - the same events, stretched -
+  and the hold reaches back 16 × that many frames, up to 24. Length 2 puts twice as much mosh
+  on screen; with strength 3 that is six times the default.
+- **Whole body** (`cover`, 0-1, was fixed at 0.25): how often an event takes the whole layout
+  box instead of a band across it.
+- **Smear** (`smear`, 0-4): how far each step drags the pixels (0 = a frozen hold).
+- **Melt** (`melt`, 0-1): instead of the hard cut of a new keyframe, the last part of an event
+  refreshes back to the live picture macroblock by macroblock, in a random order with soft
+  edges.
+- **Codec blocks** (`blocks`, 0-1): the look of real broken video. Per macroblock (16 px at
+  1920 px wide, in proportion elsewhere): that share are dragged as rigid tiles (traced from
+  their centre, so their edges stay sharp); the motion residue - this frame minus the previous
+  one moved by the last step's motion, i.e. the moving edges a decoder would add back - is
+  printed over the smear; and patches of colour drift, block-quantised, further the longer the
+  hold. It reads the previous frame, which the engine now asks the host for.
+- Both renderers draw the per-block decisions from the same hash (glitch.py's `_hash_u` is the
+  engine's `detmath::hash`, checked against fixed values), so a given event key gives the same
+  blocks, tiles and patches in either.
+- C ABI 12: `GcParams.mosh[5]` (len, cover, smear, melt, blocks); the Fusion node's types are
+  `GcParams12` / `GcStats12`.
+
 ## 2.3.2 — 2026-11-29
 
 ### EXR sequences: 5-6x faster, a third less memory

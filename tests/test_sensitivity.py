@@ -48,6 +48,9 @@ CASES = {
     "--lowres": ([], ["--lowres", "40"]),
     "--drops": (["-i", "0.9"], ["--drops", "2"]),
     "--scale": ([], ["--scale", "blocks=3,slices=3,scanlines=4,noise=3"]),
+    "--mosh": (["--gain", "mosh=3", "-i", "1", "--bursts", "0", "--density", "3"],
+               ["--mosh", "len=3,cover=1,smear=3,melt=0.5,blocks=1,repeat=4,under=0,"
+                          "trail=0.7,spread=1"]),
     "--tint": ([], ["--tint", "0.6"]),
     "--bleed": ([], ["--bleed", "25"]),
     "--jpeg-quality": ([], ["--jpeg-quality", "5"]),

@@ -177,6 +177,20 @@ function Create()
         end
     end)
 
+    group("Datamosh", "GroupMosh", function(add)
+        -- the datamosh's own controls (Mosh strength is under Effects); the defaults are its
+        -- look before they existed
+        add(function() InMoshLen = slider("Length (x event, hold up to 24 fr)", "MoshLength", 1.0, 0.25, 4, false, 0.25, 4) end)
+        add(function() InMoshCover = slider("Whole body (chance)", "MoshCover", 0.25, 0, 1) end)
+        add(function() InMoshSmear = slider("Smear (x drag)", "MoshSmear", 1.0, 0, 4, false, 0, 4) end)
+        add(function() InMoshMelt = slider("Melt (soft end)", "MoshMelt", 0.0, 0, 1) end)
+        add(function() InMoshBlocks = slider("Codec blocks", "MoshBlocks", 0.0, 0, 1) end)
+        add(function() InMoshRepeat = slider("Repeat (P-frames per step)", "MoshRepeat", 1.0, 1, 8, false, 1, 8) end)
+        add(function() InMoshUnder = slider("Live frame under smear", "MoshUnder", 1.0, 0, 1) end)
+        add(function() InMoshTrail = slider("Trail (blocks hold, melt)", "MoshTrail", 0.0, 0, 1) end)
+        add(function() InMoshSpread = slider("Spread bursts over clip", "MoshSpread", 0.0, 0, 1) end)
+    end)
+
     group("3D", "Group3D", function(add)
         add(function() In3D = checkbox("3D mode", "Mode3D", 0, 0.5) end)
         add(function() InShowPose = checkbox("Show pose (check)", "ShowPose", 0, 0.5) end)
@@ -260,18 +274,18 @@ typedef struct { uint32_t abi; uint32_t seed; double intensity, fps, tempo, dens
                  const char* appear; const char* vanish; double trans_len; double follow; double motion;
                  int32_t reveal_set; int32_t reveal_idx; double reveal_set_q; const double* landmarks;
                  double box_grow_y; double res_lines; double res_drops; double scales[13];
-                 const uint64_t* frame_keys; } GcParams11;
+                 const uint64_t* frame_keys; double mosh[9]; } GcParams13;
 typedef struct { void* ptr; int32_t width; int32_t height; int64_t stride; int32_t format; int32_t reserved; } GcImage;
 typedef struct { double ms; int32_t echo, stutter, mosh, has_box; int32_t bbox[4]; int32_t frame_fx[10];
-                 int32_t flags; int32_t warn; int32_t has_view; int32_t pad_; double view[4]; double hit; int32_t reveal; int32_t pad3_; double reveal_q; double motion; int32_t layout_from; int32_t res_block; } GcStats11;
+                 int32_t flags; int32_t warn; int32_t has_view; int32_t pad_; double view[4]; double hit; int32_t reveal; int32_t pad3_; double reveal_q; double motion; int32_t layout_from; int32_t res_block; } GcStats13;
 const char* gc_version(void);
 void gc_sizes(int32_t*);
 void* gc_engine_new(void);
 void gc_engine_free(void*);
 const char* gc_last_error(void*);
 int32_t gc_parse_targets(void*, const char*, uint32_t*);
-int32_t gc_needed(void*, const GcParams11*, int64_t, int32_t, int32_t, int32_t, int32_t*);
-int32_t gc_render(void*, const GcParams11*, int64_t, const GcImage*, const GcImage*, const GcImage*, const GcImage*, const GcImage*, GcStats11*);
+int32_t gc_needed(void*, const GcParams13*, int64_t, int32_t, int32_t, int32_t, int32_t*);
+int32_t gc_render(void*, const GcParams13*, int64_t, const GcImage*, const GcImage*, const GcImage*, const GcImage*, const GcImage*, GcStats13*);
 double gc_now_ms(void);
 int32_t gc_shot_open(void*, const char*, int64_t, int64_t, int64_t, int32_t, int32_t);
 int32_t gc_shot_missing(void*, int64_t*, int32_t);
@@ -286,7 +300,7 @@ int32_t gc_pose_missing(void*, int64_t*, int32_t);
 int32_t gc_pose_feed(void*, int64_t, const GcImage*);
 int32_t gc_pose_status(void*, GcPoseStatus*);
 ]])
-local GC_ABI = 11
+local GC_ABI = 13
 local MAX_BACK = 24
 
 local lib, lib_from, engine
@@ -335,7 +349,7 @@ local function layout_problem(l)
     if not pcall(function() l.gc_sizes(sz) end) or not pcall(function() return l.gc_pose_sizes end) then
         return "too old for this Glitcher.fuse: use the glitch_core built with it"
     end
-    local want = { ffi.sizeof("GcParams11"), ffi.sizeof("GcImage"), ffi.sizeof("GcStats11") }
+    local want = { ffi.sizeof("GcParams13"), ffi.sizeof("GcImage"), ffi.sizeof("GcStats13") }
     local got = { sz[0], sz[1], sz[2] }
     l.gc_pose_sizes(sz)
     want[4], want[5], got[4], got[5] = ffi.sizeof("GcPoseJob"), ffi.sizeof("GcPoseStatus"), sz[0], sz[1]
@@ -449,10 +463,10 @@ local function gc_image(img, into)
     return into
 end
 
-local P = ffi.new("GcParams11")
+local P = ffi.new("GcParams13")
 local lags = ffi.new("int32_t[24]")
 local back = ffi.new("GcImage[24]")
-local cur_i, out_i, plate_i, stats = ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcStats11")
+local cur_i, out_i, plate_i, stats = ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcImage"), ffi.new("GcStats13")
 local targets_text, targets_ok = nil, true
 
 local function val(inp, req) return inp:GetValue(req).Value end
@@ -902,6 +916,10 @@ function Process(req)
     layout_tick(L, req, cur, frame, w, h)
     P.box_grow, P.box_grow_y = val(InBoxGrow, req), val(InBoxGrowY, req)
     P.res_lines, P.res_drops = val(InLowRes, req), val(InDrops, req)
+    P.mosh[0], P.mosh[1], P.mosh[2] = val(InMoshLen, req), val(InMoshCover, req), val(InMoshSmear, req)
+    P.mosh[3], P.mosh[4] = val(InMoshMelt, req), val(InMoshBlocks, req)
+    P.mosh[5], P.mosh[6] = val(InMoshRepeat, req), val(InMoshUnder, req)
+    P.mosh[7], P.mosh[8] = val(InMoshTrail, req), val(InMoshSpread, req)
     local hits_s = tostring(val(InHits, req) or "")             -- referenced until gc_render returns
     P.hits, P.hit_len = hits_s, val(InHitLen, req)
     local appear_s, vanish_s = tostring(val(InAppear, req) or ""), tostring(val(InVanish, req) or "")

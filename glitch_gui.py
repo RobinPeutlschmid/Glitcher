@@ -85,6 +85,19 @@ GLOBALS = [  # key, label, min, max, step, default, cli flag
     ("lowres", "Low res (px tall, 0 = full)", 0.0, 400.0, 1.0, 0.0, "--lowres"),
     ("drops", "Resolution drops", 0.0, 2.0, 0.05, 0.0, "--drops"),
 ]
+# the datamosh's own controls (2.4, more in 2.5): settings key, label, min, max, step;
+# glitch.MOSH_KEYS order
+MOSH_CONTROLS = [
+    ("mosh_len", "Length (× event, hold)", 0.25, 4.0, 0.05),
+    ("mosh_cover", "Whole body (chance)", 0.0, 1.0, 0.01),
+    ("mosh_smear", "Smear (× drag)", 0.0, 4.0, 0.05),
+    ("mosh_melt", "Melt (soft end)", 0.0, 1.0, 0.01),
+    ("mosh_blocks", "Codec blocks", 0.0, 1.0, 0.01),
+    ("mosh_repeat", "Repeat (P-frames per step)", 1.0, 8.0, 1.0),
+    ("mosh_under", "Live frame under smear", 0.0, 1.0, 0.01),
+    ("mosh_trail", "Trail (blocks hold, melt)", 0.0, 1.0, 0.01),
+    ("mosh_spread", "Spread bursts over clip", 0.0, 1.0, 0.01),
+]
 # settings shown as two sliders, given as one X,Y option (the Y slider has no flag of its own)
 XY_PAIRS = {"grow_x": "grow_y", "pad_x": "pad_y"}
 
@@ -346,6 +359,8 @@ def preset_defaults() -> dict:
             d[f"size_{fx}"] = 1.0
     for pt in glitch.PARTS:
         d[f"only_{pt}"] = d[f"protect_{pt}"] = False
+    for k in glitch.MOSH_KEYS:
+        d[f"mosh_{k}"] = glitch.MOSH_DEFAULTS[k]
     d["timing"] = {"keys": [], "hits": [], "extra": {}, "trans": []}
     return d
 
@@ -411,6 +426,15 @@ def preset_argv(s: dict, with_output: bool = True, curve_tmp: Path | None = None
     sizes = [f"{fx}={size(fx):g}" for fx in glitch.SIZED if s[f"on_{fx}"] and abs(size(fx) - 1.0) > 1e-9]
     if sizes:
         a += ["--scale", ",".join(sizes)]
+    if s.get("on_mosh"):
+        mosh = []
+        for k in glitch.MOSH_KEYS:
+            lo, hi = glitch.MOSH_RANGES[k]
+            v = min(hi, max(lo, _flt(s.get(f"mosh_{k}"), glitch.MOSH_DEFAULTS[k])))
+            if abs(v - glitch.MOSH_DEFAULTS[k]) > 1e-9:
+                mosh.append(f"{k}={v:g}")
+        if mosh:
+            a += ["--mosh", ",".join(mosh)]
     if s.get("pose"):
         a += ["--pose", s["pose"]]
     if s.get("plate"):
@@ -806,6 +830,16 @@ class App:
             gv = self.vars[f"gain_{fx}"] = tk.DoubleVar(value=1.0)
             self._scale(row, gv, 0.0, 3.0, 0.05, self._settings_changed
                      ).pack(side="left", fill="x", expand=True)
+
+        dm = self._section(left, "Datamosh (with the Datamosh effect on)", "mosh")
+        for key, label, lo, hi, step in MOSH_CONTROLS:
+            self._slider(dm, key, label, lo, hi, step, glitch.MOSH_DEFAULTS[key[5:]])
+        ttk.Label(dm, style="Muted.TLabel", wraplength=400, justify="left",
+                  text="Length: events last longer and hold up to 24 frames. Whole body: how often "
+                       "it takes the whole subject instead of a band. Smear: how far pixels are "
+                       "dragged. Melt: ends by refreshing back block by block instead of a hard "
+                       "cut. Codec blocks: rigid macroblocks, motion residue, colour drift."
+                  ).pack(fill="x", pady=(4, 0))
 
         bp = self._section(left, "Body parts", "parts")
         for mode, label in (("only", "Glitch only"), ("protect", "Keep clean")):
@@ -3018,6 +3052,8 @@ class App:
             self.vars[f"only_{pt}"].set(False)
             self.vars[f"protect_{pt}"].set(False)
         self.vars["part_feather"].set(1.0)
+        for k in glitch.MOSH_KEYS:
+            self.vars[f"mosh_{k}"].set(glitch.MOSH_DEFAULTS[k])
         self.vars["audio_strength"].set(0.8)
         self.vars["audio_sens"].set(0.5)
         self.vars["hit_len"].set(0.5)
